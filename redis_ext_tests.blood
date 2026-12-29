@@ -148,7 +148,7 @@ test "RESP3 CLIENT TRACKING defaults, prefix overlap rejection, O(1) bounded FIF
     let st1 = c1.stats()
     assert(st1.entries == 1)
     assert(st1.order_nodes == 1)
-    assert(st1.total_bytes == 2)
+    assert(st1.total_bytes == 3)
 
     // M-01: invalidate A, reinsert A, insert C -> MUST evict B (oldest), NOT newly reinserted A!
     let c2 = TrackingCache.new(2, 1024)?
@@ -174,4 +174,92 @@ test "RESP3 CLIENT TRACKING defaults, prefix overlap rejection, O(1) bounded FIF
     // L-04: invalidate_all() convenience method.
     assert(c2.invalidate_all() == 2)
     assert(c2.stats().entries == 0 && c2.stats().total_bytes == 0)
+}
+
+test "Regression: unbracketed IPv6 & IPv4-mapped redirects, peer_host bound, failed redirect hop budget" {
+    // Raw unbracketed IPv6 redirects canonicalize to bracketed Explicit("[host]:port").
+    let r1 = parse_redirect("MOVED 42 ::1:6379")?
+    assert(r1 == .Moved { slot: 42u16, endpoint: .Explicit("[::1]:6379") })
+    let r2 = parse_redirect("-ASK 42 2001:db8::1:6380")?
+    assert(r2 == .Ask { slot: 42u16, endpoint: .Explicit("[2001:db8::1]:6380") })
+
+    // IPv4-mapped IPv6 literals (both bracketed and raw unbracketed).
+    let r3 = parse_redirect("MOVED 42 [::ffff:127.0.0.1]:6379")?
+    assert(r3 == .Moved { slot: 42u16, endpoint: .Explicit("[::ffff:127.0.0.1]:6379") })
+    let r4 = parse_redirect("MOVED 42 ::ffff:192.0.2.1:6379")?
+    assert(r4 == .Moved { slot: 42u16, endpoint: .Explicit("[::ffff:192.0.2.1]:6379") })
+    let r5 = parse_redirect("MOVED 42 [0:0:0:0:0:ffff:127.0.0.1]:6379")?
+    assert(r5 == .Moved { slot: 42u16, endpoint: .Explicit("[0:0:0:0:0:ffff:127.0.0.1]:6379") })
+
+    // Invalid IPv4-mapped forms are rejected.
+    let bad_v4_1 = try { parse_redirect("MOVED 42 [::ffff:999.0.0.1]:6379")? }
+    assert(bad_v4_1 is .Err(.InvalidAddress(_)))
+    let bad_v4_2 = try { parse_redirect("MOVED 42 [1:2:3:4:5:6::127.0.0.1]:6379")? }
+    assert(bad_v4_2 is .Err(.InvalidAddress(_)))
+    let bad_v4_3 = try { parse_redirect("MOVED 42 [::ffff:127.0.0.1:1]:6379")? }
+    assert(bad_v4_3 is .Err(.InvalidAddress(_)))
+    let bad_v4_4 = try { parse_redirect("MOVED 42 ::::6379")? }
+    assert(bad_v4_4 is .Err(.InvalidAddress(_)))
+
+    // InheritPeer rejects oversized peer_host before allocation/formatting.
+    let long_host = ""
+    for _ in 0..300 {
+        long_host.push("a")
+    }
+    let bad_peer = try { RedirectEndpoint.InheritPeer(6379u16).resolve(long_host)? }
+    assert(bad_peer is .Err(.InvalidAddress(_)))
+
+    // Rejected redirects (slot mismatch / bad peer) do NOT consume retry hops.
+    let tbl = SlotTable.new()
+    let rt = RedirectTracker.new(1)?
+    let mismatch = try { tbl.handle_redirect(mut rt, 99u16, r1, "10.0.0.1")? }
+    assert(mismatch is .Err(.InvalidRedirect(_)))
+    assert(rt.hops() == 0)
+    let ok = tbl.handle_redirect(mut rt, 42u16, r1, "10.0.0.1")?
+    assert(ok.target_addr == "[::1]:6379" && rt.hops() == 1)
+}
+
+test "Regression: stale ReadToken after put(), cross-cache ReadToken isolation, dual-key byte accounting" {
+    // H-01: stale read cannot overwrite a newer put().
+    let ca = TrackingCache.new(16, 4096)?
+    let tok_a = ca.begin_read("k")?
+    assert(ca.put("k", [2], 1000, 5000))
+    assert(!ca.commit_read(tok_a, [1], 1001, 5000))
+    assert(ca.get("k", 1002) == .Some([2]))
+
+    // H-02: ReadToken from cache A cannot commit into cache B.
+    let cb = TrackingCache.new(16, 4096)?
+    let tok_cross = ca.begin_read("shared")?
+    assert(!cb.commit_read(tok_cross, [9], 1000, 5000))
+    assert(cb.get("shared", 1000) is .None)
+
+    // M-03: cache byte accounting charges both owned key copies (map + FIFO node).
+    let small = TrackingCache.new(16, 64)?
+    let k33 = ""
+    for _ in 0..33 {
+        k33.push("x")
+    }
+    assert(!small.put(k33, [], 1000, 5000))
+    let k32 = ""
+    for _ in 0..32 {
+        k32.push("x")
+    }
+    assert(small.put(k32, [], 1000, 5000))
+    assert(small.stats().total_bytes == 64)
+
+    // M-02: prefix overlap detection works via sorted order (duplicates, nested, disjoint) and
+    // enforces MAX_RESP_CMD_BYTES budget before overlap checks.
+    let dup = try {
+        encode_client_tracking_on(TrackingConfig { mode: .Broadcast, prefixes: ["b:", "a:", "b:"] })?
+    }
+    assert(dup is .Err(.InvalidArgument(_)))
+    let nested = try {
+        encode_client_tracking_on(TrackingConfig { mode: .Broadcast, prefixes: ["z:", "user:1:", "user:"] })?
+    }
+    assert(nested is .Err(.InvalidArgument(_)))
+    let disjoint = encode_client_tracking_on(TrackingConfig {
+        mode: .Broadcast
+        prefixes: ["z:", "a:", "m:"]
+    })?
+    assert(disjoint.to_str()?.contains("PREFIX"))
 }

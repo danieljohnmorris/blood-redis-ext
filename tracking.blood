@@ -20,13 +20,31 @@ pub struct TrackingConfig {
     pub noloop: bool = false,
 }
 
+priv fn cmp_str_lex(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
 /// Two-pass RESP encoder for `CLIENT TRACKING ON [REDIRECT <id>] [PREFIX <p> ...] [BCAST] [OPTIN|OPTOUT] [NOLOOP]`.
 /// Rejects overlapping or duplicate broadcast prefixes per Redis `CLIENT TRACKING` rules.
 pub fn encode_client_tracking_on(cfg: TrackingConfig) -> std.bytes.Bytes fails { Error } {
     if !cfg.prefixes.is_empty() && cfg.mode != .Broadcast {
         fail .InvalidArgument("PREFIX is only valid with TrackingMode.Broadcast (BCAST)")
     }
-    if cfg.prefixes.len() > 64 {
+    let n_pref = cfg.prefixes.len()
+    if n_pref > 64 {
         fail .LimitExceeded("CLIENT TRACKING supports at most 64 prefixes")
     }
     let redir_str = ""
@@ -35,20 +53,6 @@ pub fn encode_client_tracking_on(cfg: TrackingConfig) -> std.bytes.Bytes fails {
             fail .InvalidArgument("REDIRECT client_id must be in 1..=$MAX_REDIS_I64")
         }
         redir_str = "$cid"
-    }
-    // Validate prefix bounds and reject overlapping/duplicate broadcast prefixes.
-    let n_pref = cfg.prefixes.len()
-    for i in 0..n_pref {
-        let pi = cfg.prefixes[i]
-        if pi.len() > MAX_KEY_BYTES {
-            fail .InvalidArgument("tracking prefix exceeds MAX_KEY_BYTES")
-        }
-        for j in (i + 1)..n_pref {
-            let pj = cfg.prefixes[j]
-            if pi.starts_with(pj) || pj.starts_with(pi) {
-                fail .InvalidArgument("overlapping or duplicate CLIENT TRACKING PREFIX is forbidden by Redis")
-            }
-        }
     }
 
     let mode_tok: Option<str> = match cfg.mode {
@@ -63,6 +67,7 @@ pub fn encode_client_tracking_on(cfg: TrackingConfig) -> std.bytes.Bytes fails {
         n_pref * 2 +
         (if cfg.noloop { 1 } else { 0 })
 
+    // Enforce individual prefix length and aggregate wire budget BEFORE prefix overlap checks.
     let total = resp_array_header_len(argc)
     total = checked_budget_add(total, checked_bulk_wire_len(6)?, MAX_RESP_CMD_BYTES)?
     total = checked_budget_add(total, checked_bulk_wire_len(8)?, MAX_RESP_CMD_BYTES)?
@@ -75,11 +80,30 @@ pub fn encode_client_tracking_on(cfg: TrackingConfig) -> std.bytes.Bytes fails {
         total = checked_budget_add(total, checked_bulk_wire_len(mt.len())?, MAX_RESP_CMD_BYTES)?
     }
     for p in cfg.prefixes {
+        if p.len() > MAX_KEY_BYTES {
+            fail .InvalidArgument("tracking prefix exceeds MAX_KEY_BYTES")
+        }
         total = checked_budget_add(total, checked_bulk_wire_len(6)?, MAX_RESP_CMD_BYTES)?
         total = checked_budget_add(total, checked_bulk_wire_len(p.len())?, MAX_RESP_CMD_BYTES)?
     }
     if cfg.noloop {
         total = checked_budget_add(total, checked_bulk_wire_len(6)?, MAX_RESP_CMD_BYTES)?
+    }
+
+    // Reject overlapping or duplicate broadcast prefixes in O(N log N) via sorted index order.
+    if n_pref > 1 {
+        let order = Vec.with_capacity<u64>(n_pref)
+        for i in 0..n_pref {
+            order.push(i)
+        }
+        order.sort_by { i, j => cmp_str_lex(cfg.prefixes[i], cfg.prefixes[j]) }
+        for k in 0..(n_pref - 1) {
+            let prev = cfg.prefixes[order[k]]
+            let next = cfg.prefixes[order[k + 1]]
+            if next.starts_with(prev) {
+                fail .InvalidArgument("overlapping or duplicate CLIENT TRACKING PREFIX is forbidden by Redis")
+            }
+        }
     }
 
     let out = std.bytes.Bytes.with_capacity(total)
@@ -123,17 +147,20 @@ pub struct CacheStats {
     pub order_nodes: u64,
 }
 
-/// Token issued by `TrackingCache.begin_read()` so an invalidation arriving while a Redis read
-/// is in flight prevents `commit_read()` from caching a stale value.
+/// Token issued by `TrackingCache.begin_read()` so an invalidation, newer write, or cache
+/// replacement occurring while a Redis read is in flight prevents `commit_read()` from caching
+/// a stale or cross-cache value.
 @derive(Eq)
 pub struct ReadToken {
+    priv cache_id: u64,
     priv key: str,
     priv epoch: u64,
+    priv write_gen: u64,
 }
 
 impl std.Show for ReadToken {
     fn show(t: ReadToken, mut out: str) {
-        out.push("ReadToken { epoch: ${t.epoch} }")
+        out.push("ReadToken { cache_id: ${t.cache_id}, epoch: ${t.epoch}, write_gen: ${t.write_gen} }")
     }
 }
 
@@ -156,11 +183,13 @@ priv struct CacheEntry {
 /// Bounded L1 cache designed for Redis RESP3 `CLIENT TRACKING` push invalidations (`caps: []`).
 /// - Uses an indexed doubly-linked FIFO node pool with O(1) unlink on replacement, expiration,
 ///   invalidation, and eviction (`nodes.len() <= max_entries`, `live_nodes == entries.len()`).
-/// - Enforces `MAX_KEY_BYTES`, `max_entries`, and `max_total_bytes` (counting key + value bytes).
+/// - Enforces `MAX_KEY_BYTES`, `max_entries`, and `max_total_bytes` (counting both owned key copies
+///   in the map and FIFO order node plus value bytes).
 /// - Supports race-free in-flight reads via `begin_read()` / `commit_read()`, targeted invalidation
 ///   (`apply_invalidation`), and full flush (`invalidate_all()` / `apply_invalidation(.None)`).
 /// - Rejects overflowing TTLs so every successful insert has a strictly positive lifetime.
 pub struct TrackingCache {
+    priv instance_id: u64,
     priv max_entries: u64,
     priv max_total_bytes: u64,
     priv total_bytes: u64,
@@ -170,6 +199,7 @@ pub struct TrackingCache {
     priv head: Option<u64>,
     priv tail: Option<u64>,
     priv inv_epoch: u64,
+    priv write_gen: u64,
     priv hits: u64,
     priv misses: u64,
     priv invalidations: u64,
@@ -193,6 +223,7 @@ pub fn TrackingCache.new(
         fail .InvalidArgument("max_total_bytes must be in 64..=268435456")
     }
     TrackingCache {
+        instance_id: std.sync.next_unique_id()
         max_entries: max_entries
         max_total_bytes: max_total_bytes
         total_bytes: 0
@@ -202,6 +233,7 @@ pub fn TrackingCache.new(
         head: .None
         tail: .None
         inv_epoch: 1
+        write_gen: 1
         hits: 0
         misses: 0
         invalidations: 0
@@ -258,17 +290,23 @@ priv fn evict_oldest(mut c: TrackingCache) -> bool {
     false
 }
 
-/// Begin a tracked read for `key`, returning a `ReadToken` bound to this cache's current
-/// invalidation epoch (tokens must only be committed to the originating `TrackingCache` instance).
+/// Begin a tracked read for `key`, returning a `ReadToken` bound to this cache's unique instance
+/// identity, invalidation epoch, and mutation generation.
 /// Fails if `key` is empty or exceeds `MAX_KEY_BYTES` before cloning.
 pub fn TrackingCache.begin_read(c: TrackingCache, key: str) -> ReadToken fails { Error } {
     if key.is_empty() || key.len() > MAX_KEY_BYTES {
         fail .InvalidArgument("cache key length must be 1..=$MAX_KEY_BYTES")
     }
-    ReadToken { key: key.clone(), epoch: c.inv_epoch }
+    ReadToken {
+        cache_id: c.instance_id
+        key: key.clone()
+        epoch: c.inv_epoch
+        write_gen: c.write_gen
+    }
 }
 
-/// Commit a tracked read result into the cache ONLY if no invalidation occurred since `begin_read()`.
+/// Commit a tracked read result into the cache ONLY if `token` originated from this cache instance
+/// and neither an invalidation nor a newer write occurred since `begin_read()`.
 pub fn TrackingCache.commit_read(
     mut c: TrackingCache,
     token: ReadToken,
@@ -276,7 +314,7 @@ pub fn TrackingCache.commit_read(
     now_ms: u64,
     ttl_ms: u64,
 ) -> bool {
-    if token.epoch != c.inv_epoch {
+    if token.cache_id != c.instance_id || token.epoch != c.inv_epoch || token.write_gen != c.write_gen {
         return false
     }
     c.put(token.key, value, now_ms, ttl_ms)
@@ -284,7 +322,7 @@ pub fn TrackingCache.commit_read(
 
 /// Insert or replace a cached entry with TTL `ttl_ms` (relative to `now_ms`).
 /// Returns `false` (without mutating cache) if `key` is empty or `> MAX_KEY_BYTES`, `ttl_ms == 0`,
-/// `now_ms + ttl_ms` overflows `u64`, or `key.len() + value.len() > max_total_bytes`.
+/// `now_ms + ttl_ms` overflows `u64`, or `2 * key.len() + value.len() > max_total_bytes`.
 pub fn TrackingCache.put(
     mut c: TrackingCache,
     key: str,
@@ -298,10 +336,14 @@ pub fn TrackingCache.put(
     if now_ms > std.u64.MAX - ttl_ms {
         return false
     }
-    if key.len() > c.max_total_bytes || value.len() > c.max_total_bytes - key.len() {
+    if key.len() > c.max_total_bytes / 2 {
         return false
     }
-    let entry_size = key.len() + value.len()
+    let key_bytes = key.len() * 2
+    if value.len() > c.max_total_bytes - key_bytes {
+        return false
+    }
+    let entry_size = key_bytes + value.len()
     let expires_at = now_ms + ttl_ms
 
     // Remove existing entry and unlink its FIFO node in O(1) if updating.
@@ -334,6 +376,7 @@ pub fn TrackingCache.put(
         node_idx: idx
     })
     c.total_bytes += entry_size
+    c.write_gen += 1
     true
 }
 

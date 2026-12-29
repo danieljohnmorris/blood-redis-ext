@@ -89,7 +89,8 @@ priv fn is_ipv4_literal(host: str) -> bool {
 
 priv fn is_ipv6_literal(host: str) -> bool {
     if host.is_empty() || host.len() > 45 { return false }
-    // Count "::" occurrences (at most 1) and validate hex groups (1..=4 hex digits).
+    // Count "::" occurrences (at most 1) and validate hex groups (1..=4 hex digits),
+    // allowing an optional IPv4-embedded final component (counted as 2 16-bit groups).
     let double_colon: u64 = 0
     let i: u64 = 0
     let n = host.len()
@@ -108,13 +109,25 @@ priv fn is_ipv6_literal(host: str) -> bool {
             continue
         }
         let g_start = i
+        let has_dot = false
         while i < n && host.byte(i) != 58 {
-            if !is_hex_digit(host.byte(i)) { return false }
+            if host.byte(i) == 46 {
+                has_dot = true
+            }
             i += 1
         }
-        let g_len = i - g_start
-        if g_len == 0 || g_len > 4 { return false }
-        groups += 1
+        if has_dot {
+            if i != n { return false }
+            if !is_ipv4_literal(host[g_start..n].clone()) { return false }
+            groups += 2
+        } else {
+            let g_len = i - g_start
+            if g_len == 0 || g_len > 4 { return false }
+            for k in g_start..i {
+                if !is_hex_digit(host.byte(k)) { return false }
+            }
+            groups += 1
+        }
     }
     if double_colon == 0 {
         groups == 8
@@ -214,7 +227,15 @@ pub fn RedirectEndpoint.resolve(ep: RedirectEndpoint, peer_host: str) -> str fai
             addr.clone()
         }
         .InheritPeer(port) => {
-            let formatted = if peer_host.contains(":") && !peer_host.starts_with("[") {
+            if peer_host.is_empty() || peer_host.len() > MAX_ADDR_BYTES {
+                fail .InvalidAddress("peer host length out of range 1..=$MAX_ADDR_BYTES")
+            }
+            let needs_brackets = !peer_host.starts_with("[") && peer_host.contains(":")
+            let formatted_len = peer_host.len() + 1 + decimal_digits(port.to_u64()) + (if needs_brackets { 2 } else { 0 })
+            if formatted_len > MAX_ADDR_BYTES {
+                fail .InvalidAddress("node address length out of range 1..=$MAX_ADDR_BYTES")
+            }
+            let formatted = if needs_brackets {
                 "[$peer_host]:$port"
             } else {
                 "$peer_host:$port"
@@ -254,17 +275,44 @@ pub fn parse_redirect(raw: str) -> ClusterRedirect fails { Error } {
         fail .InvalidRedirect("redirect slot out of range 0..=16383")
     }
     let addr = parts[2].clone()
-    let endpoint = if addr.starts_with(":") {
-        let port = parse_u64_exact(addr[1..addr.len()].clone()) catch {
-            _ => fail .InvalidAddress("invalid port in empty-host redirect")
+    let last_colon: Option<u64> = .None
+    for i in 0..addr.len() {
+        if addr.byte(i) == 58 {
+            last_colon = .Some(i)
         }
-        if port == 0 || port > 65535 {
-            fail .InvalidAddress("port out of range 1..=65535")
+    }
+    let endpoint = match last_colon {
+        .Some(ci) if ci == 0 => {
+            let port = parse_u64_exact(addr[1..addr.len()].clone()) catch {
+                _ => fail .InvalidAddress("invalid port in empty-host redirect")
+            }
+            if port == 0 || port > 65535 {
+                fail .InvalidAddress("port out of range 1..=65535")
+            }
+            RedirectEndpoint.InheritPeer(port.to_u16())
         }
-        RedirectEndpoint.InheritPeer(port.to_u16())
-    } else {
-        validate_node_addr(addr)?
-        RedirectEndpoint.Explicit(addr)
+        .Some(ci) if addr.byte(0) != 91 && addr[0..ci].contains(":") => {
+            // Support real-world Redis Cluster raw unbracketed IPv6 redirects
+            // (e.g. "::1:6379", "2001:db8::1:6379", "::ffff:127.0.0.1:6379")
+            // and canonicalize them to "[host]:port".
+            let host_part = addr[0..ci].clone()
+            if !is_ipv6_literal(host_part) {
+                fail .InvalidAddress("invalid IPv6 literal in redirect")
+            }
+            let port = parse_u64_exact(addr[(ci + 1)..addr.len()].clone()) catch {
+                _ => fail .InvalidAddress("invalid numeric port in IPv6 redirect")
+            }
+            if port == 0 || port > 65535 {
+                fail .InvalidAddress("port out of range 1..=65535")
+            }
+            let canonical = "[$host_part]:$port"
+            validate_node_addr(canonical)?
+            RedirectEndpoint.Explicit(canonical)
+        }
+        _ => {
+            validate_node_addr(addr)?
+            RedirectEndpoint.Explicit(addr)
+        }
     }
     if kind == "MOVED" {
         .Moved { slot: slot_u64.to_u16(), endpoint: endpoint }
@@ -378,13 +426,13 @@ pub fn SlotTable.handle_redirect(
     redirect: ClusterRedirect,
     peer_host: str,
 ) -> RedirectDecision fails { Error } {
-    tracker.record_hop()?
     match redirect {
         .Moved { slot, endpoint } => {
             if slot != expected_slot || slot >= CLUSTER_SLOTS {
                 fail .InvalidRedirect("MOVED slot does not match expected command slot")
             }
             let addr = endpoint.resolve(peer_host)?
+            tracker.record_hop()?
             let idx = slot.to_u64()
             if t.slots[idx] is .None {
                 t.covered += 1
@@ -397,6 +445,7 @@ pub fn SlotTable.handle_redirect(
                 fail .InvalidRedirect("ASK slot does not match expected command slot")
             }
             let addr = endpoint.resolve(peer_host)?
+            tracker.record_hop()?
             RedirectDecision { target_addr: addr, needs_asking: true }
         }
     }
