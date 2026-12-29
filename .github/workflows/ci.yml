@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'site/**'
+      - '*.md'
+  pull_request:
+    paths-ignore:
+      - 'site/**'
+      - '*.md'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Blood v0.0.26
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_installer="$(mktemp)"
+          trap 'rm -f "$tmp_installer"' EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 https://blood-lang.org/install.sh -o "$tmp_installer"
+          head -n 1 "$tmp_installer" | grep -q '^#!/'
+          BLOOD_VERSION=v0.0.26 sh "$tmp_installer"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version | grep -Fq "0.0.26"
+
+      - name: Check, lint, and test (debug)
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check --all-errors
+          blood lint
+          blood test
+
+      - name: Test (scrubbed release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release

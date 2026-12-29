@@ -1,0 +1,177 @@
+namespace redis_ext
+
+test "CRC16-XMODEM, hashtag rules, strict host/IPv6 validation, empty-host redirect, and bounded handle_redirect" {
+    assert(crc16_xmodem(std.bytes.of_str("123456789").view_of()) == 0x31C3u16)
+    assert(hash_slot("{user1000}.following") == hash_slot("{user1000}.followers"))
+    assert(hash_slot("foo{{bar}}zap") == hash_slot("{bar"))
+    assert(hash_slot("foo{bar}{zap}") == hash_slot("bar"))
+    assert(hash_slot("foo{}bar") != hash_slot(""))
+
+    // Valid IPv4, IPv6, hostname, and empty-host (:6380) redirects.
+    let m = parse_redirect("-MOVED 3999 127.0.0.1:6381")?
+    assert(m == .Moved { slot: 3999u16, endpoint: .Explicit("127.0.0.1:6381") })
+    let a = parse_redirect("ASK 12182 [::1]:6382")?
+    assert(a == .Ask { slot: 12182u16, endpoint: .Explicit("[::1]:6382") })
+    let inh = parse_redirect("-MOVED 42 :6380")?
+    assert(inh == .Moved { slot: 42u16, endpoint: .InheritPeer(6380u16) })
+    let host_r = parse_redirect("MOVED 10 redis-1.internal:6379")?
+    assert(host_r == .Moved { slot: 10u16, endpoint: .Explicit("redis-1.internal:6379") })
+
+    // Reject malformed IPs, bad IPv6, unbalanced brackets, CRLF, slot >= 16384, port 0.
+    let b1 = try { parse_redirect("MOVED 10 999.999.999.999:6379")? }
+    assert(b1 is .Err(.InvalidAddress(_)))
+    let b2 = try { parse_redirect("MOVED 10 [not-an-ip]:6379")? }
+    assert(b2 is .Err(.InvalidAddress(_)))
+    let b3 = try { parse_redirect("MOVED 10 [1:::2]:6379")? }
+    assert(b3 is .Err(.InvalidAddress(_)))
+    let b4 = try { parse_redirect("MOVED 10 host]:6379")? }
+    assert(b4 is .Err(.InvalidAddress(_)))
+    let b5 = try { parse_redirect("MOVED 10 127.0.0.1:6379\r\n")? }
+    assert(b5 is .Err(.InvalidAddress(_)))
+    let b6 = try { parse_redirect("MOVED 16384 127.0.0.1:6379")? }
+    assert(b6 is .Err(.InvalidRedirect(_)))
+    let b7 = try { parse_redirect("MOVED 10 127.0.0.1:0")? }
+    assert(b7 is .Err(.InvalidAddress(_)))
+
+    // Integrated bounded handle_redirect: MOVED mutates SlotTable, ASK preserves it, InheritPeer resolves.
+    let tbl = SlotTable.new()
+    tbl.assign_range(0u16, 16383u16, "10.0.0.1:6379")?
+    let rt = RedirectTracker.new(3)?
+
+    let d1 = tbl.handle_redirect(mut rt, 3999u16, m, "10.0.0.1")?
+    assert(d1.target_addr == "127.0.0.1:6381" && !d1.needs_asking)
+    assert(tbl.route_slot(3999u16) == .Some("127.0.0.1:6381"))
+
+    let d2 = tbl.handle_redirect(mut rt, 12182u16, a, "10.0.0.1")?
+    assert(d2.target_addr == "[::1]:6382" && d2.needs_asking)
+    assert(tbl.route_slot(12182u16) == .Some("10.0.0.1:6379"))
+
+    let d3 = tbl.handle_redirect(mut rt, 42u16, inh, "10.0.0.9")?
+    assert(d3.target_addr == "10.0.0.9:6380" && !d3.needs_asking)
+
+    // 4th hop exceeds max_hops = 3.
+    let loop_err = try { tbl.handle_redirect(mut rt, 42u16, inh, "10.0.0.9")? }
+    assert(loop_err is .Err(.TooManyRedirects { hops: 4, max: 3 }))
+}
+
+test "Redis Streams exact RESP encoders, binary values, XPENDING, and signed i64 bounds" {
+    let id1 = StreamId.parse("1700000000000-0")?
+    let id2 = StreamId.parse("1700000000000-1")?
+    assert(StreamId.cmp(id1, id2) == -1)
+
+    // Reject oversized zero-padded StreamId (> 41 bytes) and u64 overflow.
+    let ovf_id = try { StreamId.parse("18446744073709551616-0")? }
+    assert(ovf_id is .Err(.InvalidStreamId(_)))
+    let long_id = try { StreamId.parse("000000000000000000000000000000000000000001-0")? }
+    assert(long_id is .Err(.InvalidStreamId(_)))
+
+    // Binary value with NUL + CRLF in XADD: verify exact bytes.
+    let bin_val: Vec<u8> = [0, 13, 10, 255]
+    let xadd = encode_xadd("orders", .Auto, [StreamField { name: "bin", value: bin_val }], .Approx(1000))?
+    let exp = std.bytes.Bytes.new()
+    exp.push_str("*8\r\n$$4\r\nXADD\r\n$$6\r\norders\r\n$$6\r\nMAXLEN\r\n$$1\r\n~\r\n$$4\r\n1000\r\n$$1\r\n*\r\n$$3\r\nbin\r\n$$4\r\n")
+    exp.push_byte(0)
+    exp.push_byte(13)
+    exp.push_byte(10)
+    exp.push_byte(255)
+    exp.push_str("\r\n")
+    assert(xadd.view_of() == exp.view_of())
+
+    // Exact wire assertion for XREADGROUP.
+    let xrg = encode_xreadgroup(
+        "workers",
+        "c1",
+        [StreamCursor { stream: "orders", id: ">" }],
+        .Some(10),
+        .Some(5000),
+        false,
+    )?
+    assert(xrg.to_str()? == "*11\r\n$$10\r\nXREADGROUP\r\n$$5\r\nGROUP\r\n$$7\r\nworkers\r\n$$2\r\nc1\r\n$$5\r\nCOUNT\r\n$$2\r\n10\r\n$$5\r\nBLOCK\r\n$$4\r\n5000\r\n$$7\r\nSTREAMS\r\n$$6\r\norders\r\n$$1\r\n>\r\n")
+
+    // Exact wire assertions for XGROUP CREATE, XACK, XPENDING, XAUTOCLAIM.
+    let xg = encode_xgroup_create("orders", "workers", "$", true)?
+    assert(xg.to_str()? == "*6\r\n$$6\r\nXGROUP\r\n$$6\r\nCREATE\r\n$$6\r\norders\r\n$$7\r\nworkers\r\n$$1\r\n$$\r\n$$8\r\nMKSTREAM\r\n")
+
+    let xack = encode_xack("orders", "workers", [id1])?
+    assert(xack.to_str()? == "*4\r\n$$4\r\nXACK\r\n$$6\r\norders\r\n$$7\r\nworkers\r\n$$15\r\n1700000000000-0\r\n")
+
+    let xp = encode_xpending(XPendingQuery {
+        stream: "orders"
+        group: "workers"
+        start: "-"
+        end: "+"
+        count: 10
+        consumer: .Some("c1")
+    })?
+    assert(xp.to_str()? == "*7\r\n$$8\r\nXPENDING\r\n$$6\r\norders\r\n$$7\r\nworkers\r\n$$1\r\n-\r\n$$1\r\n+\r\n$$2\r\n10\r\n$$2\r\nc1\r\n")
+
+    let xac = encode_xautoclaim("orders", "workers", "c2", 60_000, "0", .Some(5))?
+    assert(xac.to_str()? == "*8\r\n$$10\r\nXAUTOCLAIM\r\n$$6\r\norders\r\n$$7\r\nworkers\r\n$$2\r\nc2\r\n$$5\r\n60000\r\n$$3\r\n0-0\r\n$$5\r\nCOUNT\r\n$$1\r\n5\r\n")
+
+    // Reject Redis i64.MAX + 1 on MAXLEN / COUNT / BLOCK / min_idle_ms.
+    let bad_ml = try { encode_xadd("s", .Auto, [StreamField { name: "a", value: [1] }], .Exact(MAX_REDIS_I64 + 1))? }
+    assert(bad_ml is .Err(.InvalidArgument(_)))
+
+    // H-03 / M-13 boundary check: checked_bulk_wire_len at MAX - 12, MAX, MAX + 1 never underflows!
+    let r_m12 = try { checked_bulk_wire_len(MAX_RESP_CMD_BYTES - 12)? }
+    assert(r_m12 is .Err(.LimitExceeded(_)))
+    let r_max = try { checked_bulk_wire_len(MAX_RESP_CMD_BYTES)? }
+    assert(r_max is .Err(.LimitExceeded(_)))
+    let r_plus = try { checked_bulk_wire_len(MAX_RESP_CMD_BYTES + 1)? }
+    assert(r_plus is .Err(.LimitExceeded(_)))
+    // Exact fit: *1\r\n (4) + $<8 digits>\r\n (11) + payload (MAX - 17) + \r\n (2) == MAX_RESP_CMD_BYTES!
+    assert(checked_bulk_wire_len(MAX_RESP_CMD_BYTES - 17)? == MAX_RESP_CMD_BYTES - 4)
+}
+
+test "RESP3 CLIENT TRACKING defaults, prefix overlap rejection, O(1) bounded FIFO cache, and ReadToken" {
+    // H-04: noloop defaults to false for safe local write coherence.
+    let def_cfg = TrackingConfig {}
+    assert(!def_cfg.noloop)
+    let def_cmd = encode_client_tracking_on(def_cfg)?
+    assert(def_cmd.to_str()? == "*3\r\n$$6\r\nCLIENT\r\n$$8\r\nTRACKING\r\n$$2\r\nON\r\n")
+
+    // M-09: overlapping and duplicate broadcast prefixes must be rejected.
+    let ov1 = try {
+        encode_client_tracking_on(TrackingConfig { mode: .Broadcast, prefixes: ["user:", "user:profile:"] })?
+    }
+    assert(ov1 is .Err(.InvalidArgument(_)))
+    let ov2 = try {
+        encode_client_tracking_on(TrackingConfig { mode: .Broadcast, prefixes: ["", "a:"] })?
+    }
+    assert(ov2 is .Err(.InvalidArgument(_)))
+
+    // H-01: repeated replacement of 1 key MUST keep order_nodes == 1 (zero unbounded growth!).
+    let c1 = TrackingCache.new(1, 64)?
+    for i in 0..200 {
+        assert(c1.put("k", [65], 1000 + i, 5000))
+    }
+    let st1 = c1.stats()
+    assert(st1.entries == 1)
+    assert(st1.order_nodes == 1)
+    assert(st1.total_bytes == 2)
+
+    // M-01: invalidate A, reinsert A, insert C -> MUST evict B (oldest), NOT newly reinserted A!
+    let c2 = TrackingCache.new(2, 1024)?
+    assert(c2.put("A", [1], 1000, 5000))
+    assert(c2.put("B", [2], 1000, 5000))
+    assert(c2.apply_invalidation(.Some(["A"])) == 1)
+    assert(c2.put("A", [3], 2000, 5000))
+    assert(c2.put("C", [4], 2000, 5000))
+    assert(c2.get("B", 2000) is .None)
+    assert(c2.get("A", 2000) == .Some([3]))
+    assert(c2.get("C", 2000) == .Some([4]))
+    assert(c2.stats().order_nodes == 2)
+
+    // M-02: in-flight ReadToken rejected if invalidation arrives before commit_read.
+    let tok = c2.begin_read("X")?
+    let _ = c2.apply_invalidation(.Some(["X"]))
+    assert(!c2.commit_read(tok, [9], 3000, 5000))
+    assert(c2.get("X", 3000) is .None)
+
+    // L-03: overflowing TTL rejected cleanly.
+    assert(!c2.put("Z", [1], std.u64.MAX, 1))
+
+    // L-04: invalidate_all() convenience method.
+    assert(c2.invalidate_all() == 2)
+    assert(c2.stats().entries == 0 && c2.stats().total_bytes == 0)
+}

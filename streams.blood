@@ -1,0 +1,432 @@
+namespace redis_ext
+
+/// Validated Redis Stream Entry ID (`<ms>-<seq>`).
+@derive(Copy, Eq)
+pub struct StreamId {
+    pub ms: u64,
+    pub seq: u64,
+}
+
+impl std.Show for StreamId {
+    fn show(id: StreamId, mut out: str) {
+        out.push("${id.ms}-${id.seq}")
+    }
+}
+
+pub fn StreamId.format(id: StreamId) -> str {
+    "${id.ms}-${id.seq}"
+}
+
+/// Parse an exact `<ms>-<seq>` Redis Stream ID (bounded to `3..=41` bytes; rejects whitespace,
+/// negative values, leading-zero padding beyond 20 digits, or `u64` overflow).
+pub fn StreamId.parse(raw: str) -> StreamId fails { Error } {
+    if raw.len() < 3 || raw.len() > 41 {
+        fail .InvalidStreamId("stream ID length must be 3..=41 bytes")
+    }
+    let dash: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw.byte(i) == 45 {
+            if dash is .Some(_) {
+                fail .InvalidStreamId("stream ID contains multiple '-'")
+            }
+            dash = .Some(i)
+        }
+    }
+    let .Some(di) = dash else {
+        fail .InvalidStreamId("stream ID missing '-'")
+    }
+    let ms = parse_u64_exact(raw[0..di].clone()) catch {
+        _ => fail .InvalidStreamId("invalid millisecond component in stream ID")
+    }
+    let seq = parse_u64_exact(raw[(di + 1)..raw.len()].clone()) catch {
+        _ => fail .InvalidStreamId("invalid sequence component in stream ID")
+    }
+    StreamId { ms: ms, seq: seq }
+}
+
+/// Compare two `StreamId`s (`-1` if `a < b`, `0` if `a == b`, `1` if `a > b`).
+pub fn StreamId.cmp(a: StreamId, b: StreamId) -> i64 {
+    if a.ms < b.ms { return -1 }
+    if a.ms > b.ms { return 1 }
+    if a.seq < b.seq { return -1 }
+    if a.seq > b.seq { return 1 }
+    0
+}
+
+/// Stream ID selector for `XADD` (`Auto` = `*`, or explicit `Exact(StreamId)`).
+@derive(Copy, Eq, Show)
+pub enum XAddId {
+    Auto,
+    Exact(StreamId),
+}
+
+/// Optional stream trimming policy for `XADD` (`MAXLEN [= | ~] <threshold>`).
+@derive(Copy, Eq, Show)
+pub enum StreamMaxLen {
+    None,
+    Exact(u64),
+    Approx(u64),
+}
+
+/// A single field/value pair for `XADD` (UTF-8 field name, binary-safe value; redacted `Show`).
+@derive(Eq)
+pub struct StreamField {
+    pub name: str,
+    pub value: Vec<u8>,
+}
+
+impl std.Show for StreamField {
+    fn show(f: StreamField, mut out: str) {
+        out.push("StreamField { name: \"${sanitize_diag(f.name, 64)}\", value_len: ${f.value.len()} }")
+    }
+}
+
+/// Stream + start ID pair for `XREADGROUP` (e.g. `("orders", ">")` or `("orders", "0")`).
+@derive(Eq, Show)
+pub struct StreamCursor {
+    pub stream: str,
+    pub id: str,
+}
+
+priv fn validate_non_empty_key(field: str, val: str) fails { Error } {
+    if val.is_empty() || val.len() > MAX_KEY_BYTES {
+        fail .InvalidArgument("$field length must be 1..=$MAX_KEY_BYTES")
+    }
+}
+
+priv fn validate_redis_i64(field: str, val: u64) fails { Error } {
+    if val > MAX_REDIS_I64 {
+        fail .InvalidArgument("$field exceeds Redis signed 64-bit integer limit")
+    }
+}
+
+/// Two-pass, single-allocation RESP encoder for `XADD <stream> [MAXLEN [= | ~] <n>] <* | ms-seq> <field> <value> ...`.
+/// Validates all arguments and enforces `MAX_RESP_CMD_BYTES` before allocating output.
+pub fn encode_xadd(
+    stream: str,
+    id: XAddId,
+    fields: [StreamField],
+    max_len: StreamMaxLen = .None,
+) -> std.bytes.Bytes fails { Error } {
+    validate_non_empty_key("stream", stream)?
+    if fields.is_empty() || fields.len() > MAX_STREAM_FIELDS {
+        fail .InvalidArgument("XADD requires 1..=$MAX_STREAM_FIELDS field/value pairs")
+    }
+    let id_str = match id {
+        .Auto => "*"
+        .Exact(sid) => {
+            if sid.ms == 0 && sid.seq == 0 {
+                fail .InvalidStreamId("XADD explicit stream ID must be > 0-0")
+            }
+            sid.format()
+        }
+    }
+    let max_len_str = ""
+    let has_maxlen = false
+    let maxlen_op = ""
+    match max_len {
+        .None => {}
+        .Exact(n) => {
+            validate_redis_i64("MAXLEN", n)?
+            has_maxlen = true
+            maxlen_op = "="
+            max_len_str = "$n"
+        }
+        .Approx(n) => {
+            validate_redis_i64("MAXLEN", n)?
+            has_maxlen = true
+            maxlen_op = "~"
+            max_len_str = "$n"
+        }
+    }
+
+    // Pass 1: exact size preflight over borrowed inputs (zero intermediate payload clones).
+    let argc: u64 = 3 + (if has_maxlen { 3 } else { 0 }) + fields.len() * 2
+    let total = resp_array_header_len(argc)
+    total = checked_budget_add(total, checked_bulk_wire_len(4)?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(stream.len())?, MAX_RESP_CMD_BYTES)?
+    if has_maxlen {
+        total = checked_budget_add(total, checked_bulk_wire_len(6)?, MAX_RESP_CMD_BYTES)?
+        total = checked_budget_add(total, checked_bulk_wire_len(1)?, MAX_RESP_CMD_BYTES)?
+        total = checked_budget_add(total, checked_bulk_wire_len(max_len_str.len())?, MAX_RESP_CMD_BYTES)?
+    }
+    total = checked_budget_add(total, checked_bulk_wire_len(id_str.len())?, MAX_RESP_CMD_BYTES)?
+    for f in fields {
+        validate_non_empty_key("field name", f.name)?
+        total = checked_budget_add(total, checked_bulk_wire_len(f.name.len())?, MAX_RESP_CMD_BYTES)?
+        total = checked_budget_add(total, checked_bulk_wire_len(f.value.len())?, MAX_RESP_CMD_BYTES)?
+    }
+
+    // Pass 2: exact single allocation.
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("*$argc\r\n")
+    push_resp_bulk_str(mut out, "XADD")
+    push_resp_bulk_str(mut out, stream)
+    if has_maxlen {
+        push_resp_bulk_str(mut out, "MAXLEN")
+        push_resp_bulk_str(mut out, maxlen_op)
+        push_resp_bulk_str(mut out, max_len_str)
+    }
+    push_resp_bulk_str(mut out, id_str)
+    for f in fields {
+        push_resp_bulk_str(mut out, f.name)
+        push_resp_bulk_bytes(mut out, f.value.view_of())
+    }
+    out
+}
+
+/// Encode `XGROUP CREATE <stream> <group> <start_id> [MKSTREAM]`.
+/// Normalizes explicit `<ms>-<seq>` IDs via `StreamId.format()`.
+pub fn encode_xgroup_create(
+    stream: str,
+    group: str,
+    start_id: str = "$",
+    mkstream: bool = true,
+) -> std.bytes.Bytes fails { Error } {
+    validate_non_empty_key("stream", stream)?
+    validate_non_empty_key("group", group)?
+    let norm_id = if start_id == "$" || start_id == "0" {
+        start_id.clone()
+    } else {
+        StreamId.parse(start_id)?.format()
+    }
+    let argc: u64 = if mkstream { 6 } else { 5 }
+    let total = resp_array_header_len(argc)
+    total = checked_budget_add(total, checked_bulk_wire_len(6)?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(6)?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(stream.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(group.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(norm_id.len())?, MAX_RESP_CMD_BYTES)?
+    if mkstream {
+        total = checked_budget_add(total, checked_bulk_wire_len(8)?, MAX_RESP_CMD_BYTES)?
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("*$argc\r\n")
+    push_resp_bulk_str(mut out, "XGROUP")
+    push_resp_bulk_str(mut out, "CREATE")
+    push_resp_bulk_str(mut out, stream)
+    push_resp_bulk_str(mut out, group)
+    push_resp_bulk_str(mut out, norm_id)
+    if mkstream {
+        push_resp_bulk_str(mut out, "MKSTREAM")
+    }
+    out
+}
+
+/// Two-pass RESP encoder for `XREADGROUP GROUP <group> <consumer> [COUNT <n>] [BLOCK <ms>] [NOACK] STREAMS <key...> <id...>`.
+pub fn encode_xreadgroup(
+    group: str,
+    consumer: str,
+    streams: [StreamCursor],
+    count: Option<u64> = .None,
+    block_ms: Option<u64> = .None,
+    noack: bool = false,
+) -> std.bytes.Bytes fails { Error } {
+    validate_non_empty_key("group", group)?
+    validate_non_empty_key("consumer", consumer)?
+    if streams.is_empty() || streams.len() > MAX_READ_STREAMS {
+        fail .InvalidArgument("XREADGROUP requires 1..=$MAX_READ_STREAMS streams")
+    }
+    let count_str = ""
+    if count is .Some(c) {
+        if c == 0 { fail .InvalidArgument("XREADGROUP COUNT must be >= 1") }
+        validate_redis_i64("COUNT", c)?
+        count_str = "$c"
+    }
+    let block_str = ""
+    if block_ms is .Some(ms) {
+        validate_redis_i64("BLOCK", ms)?
+        block_str = "$ms"
+    }
+
+    let norm_ids = Vec.with_capacity<str>(streams.len())
+    for sc in streams {
+        validate_non_empty_key("stream", sc.stream)?
+        if sc.id == ">" || sc.id == "0" {
+            norm_ids.push(sc.id.clone())
+        } else {
+            norm_ids.push(StreamId.parse(sc.id)?.format())
+        }
+    }
+
+    let argc: u64 = 5 +
+        (if count is .Some(_) { 2 } else { 0 }) +
+        (if block_ms is .Some(_) { 2 } else { 0 }) +
+        (if noack { 1 } else { 0 }) +
+        streams.len() * 2
+    let total = resp_array_header_len(argc)
+    total = checked_budget_add(total, checked_bulk_wire_len(10)?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(5)?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(group.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(consumer.len())?, MAX_RESP_CMD_BYTES)?
+    if count is .Some(_) {
+        total = checked_budget_add(total, checked_bulk_wire_len(5)?, MAX_RESP_CMD_BYTES)?
+        total = checked_budget_add(total, checked_bulk_wire_len(count_str.len())?, MAX_RESP_CMD_BYTES)?
+    }
+    if block_ms is .Some(_) {
+        total = checked_budget_add(total, checked_bulk_wire_len(5)?, MAX_RESP_CMD_BYTES)?
+        total = checked_budget_add(total, checked_bulk_wire_len(block_str.len())?, MAX_RESP_CMD_BYTES)?
+    }
+    if noack {
+        total = checked_budget_add(total, checked_bulk_wire_len(5)?, MAX_RESP_CMD_BYTES)?
+    }
+    total = checked_budget_add(total, checked_bulk_wire_len(7)?, MAX_RESP_CMD_BYTES)?
+    for sc in streams {
+        total = checked_budget_add(total, checked_bulk_wire_len(sc.stream.len())?, MAX_RESP_CMD_BYTES)?
+    }
+    for nid in norm_ids {
+        total = checked_budget_add(total, checked_bulk_wire_len(nid.len())?, MAX_RESP_CMD_BYTES)?
+    }
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("*$argc\r\n")
+    push_resp_bulk_str(mut out, "XREADGROUP")
+    push_resp_bulk_str(mut out, "GROUP")
+    push_resp_bulk_str(mut out, group)
+    push_resp_bulk_str(mut out, consumer)
+    if count is .Some(_) {
+        push_resp_bulk_str(mut out, "COUNT")
+        push_resp_bulk_str(mut out, count_str)
+    }
+    if block_ms is .Some(_) {
+        push_resp_bulk_str(mut out, "BLOCK")
+        push_resp_bulk_str(mut out, block_str)
+    }
+    if noack {
+        push_resp_bulk_str(mut out, "NOACK")
+    }
+    push_resp_bulk_str(mut out, "STREAMS")
+    for sc in streams {
+        push_resp_bulk_str(mut out, sc.stream)
+    }
+    for nid in norm_ids {
+        push_resp_bulk_str(mut out, nid)
+    }
+    out
+}
+
+/// Encode `XACK <stream> <group> <id> [<id> ...]`.
+pub fn encode_xack(stream: str, group: str, ids: [StreamId]) -> std.bytes.Bytes fails { Error } {
+    validate_non_empty_key("stream", stream)?
+    validate_non_empty_key("group", group)?
+    if ids.is_empty() || ids.len() > MAX_ACK_IDS {
+        fail .InvalidArgument("XACK requires 1..=$MAX_ACK_IDS stream IDs")
+    }
+    let argc = 3 + ids.len()
+    let total = resp_array_header_len(argc)
+    total = checked_budget_add(total, checked_bulk_wire_len(4)?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(stream.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(group.len())?, MAX_RESP_CMD_BYTES)?
+    let formatted = Vec.with_capacity<str>(ids.len())
+    for id in ids {
+        let s = id.format()
+        total = checked_budget_add(total, checked_bulk_wire_len(s.len())?, MAX_RESP_CMD_BYTES)?
+        formatted.push(s)
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("*$argc\r\n")
+    push_resp_bulk_str(mut out, "XACK")
+    push_resp_bulk_str(mut out, stream)
+    push_resp_bulk_str(mut out, group)
+    for s in formatted {
+        push_resp_bulk_str(mut out, s)
+    }
+    out
+}
+
+/// Query parameters for `encode_xpending`.
+@derive(Eq, Show)
+pub struct XPendingQuery {
+    pub stream: str,
+    pub group: str,
+    pub start: str = "-",
+    pub end: str = "+",
+    pub count: u64 = 10,
+    pub consumer: Option<str> = .None,
+}
+
+/// Encode `XPENDING <stream> <group> <start> <end> <count> [consumer]`.
+/// `start`/`end` may be `"-"`, `"+"`, or a validated `<ms>-<seq>` StreamId.
+pub fn encode_xpending(q: XPendingQuery) -> std.bytes.Bytes fails { Error } {
+    validate_non_empty_key("stream", q.stream)?
+    validate_non_empty_key("group", q.group)?
+    if q.count == 0 { fail .InvalidArgument("XPENDING count must be >= 1") }
+    validate_redis_i64("COUNT", q.count)?
+    let norm_start = if q.start == "-" { "-" } else { StreamId.parse(q.start)?.format() }
+    let norm_end = if q.end == "+" { "+" } else { StreamId.parse(q.end)?.format() }
+    if q.consumer is .Some(c) {
+        validate_non_empty_key("consumer", c)?
+    }
+    let count_str = "${q.count}"
+    let argc: u64 = if q.consumer is .Some(_) { 7 } else { 6 }
+    let total = resp_array_header_len(argc)
+    total = checked_budget_add(total, checked_bulk_wire_len(8)?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(q.stream.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(q.group.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(norm_start.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(norm_end.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(count_str.len())?, MAX_RESP_CMD_BYTES)?
+    if q.consumer is .Some(c) {
+        total = checked_budget_add(total, checked_bulk_wire_len(c.len())?, MAX_RESP_CMD_BYTES)?
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("*$argc\r\n")
+    push_resp_bulk_str(mut out, "XPENDING")
+    push_resp_bulk_str(mut out, q.stream)
+    push_resp_bulk_str(mut out, q.group)
+    push_resp_bulk_str(mut out, norm_start)
+    push_resp_bulk_str(mut out, norm_end)
+    push_resp_bulk_str(mut out, count_str)
+    if q.consumer is .Some(c) {
+        push_resp_bulk_str(mut out, c)
+    }
+    out
+}
+
+/// Encode `XAUTOCLAIM <stream> <group> <consumer> <min-idle-time> <start> [COUNT <n>]`.
+pub fn encode_xautoclaim(
+    stream: str,
+    group: str,
+    consumer: str,
+    min_idle_ms: u64,
+    start_id: str = "0-0",
+    count: Option<u64> = .None,
+) -> std.bytes.Bytes fails { Error } {
+    validate_non_empty_key("stream", stream)?
+    validate_non_empty_key("group", group)?
+    validate_non_empty_key("consumer", consumer)?
+    validate_redis_i64("min_idle_ms", min_idle_ms)?
+    let norm_start = if start_id == "0" { "0-0" } else { StreamId.parse(start_id)?.format() }
+    let count_str = ""
+    if count is .Some(c) {
+        if c == 0 { fail .InvalidArgument("XAUTOCLAIM COUNT must be >= 1") }
+        validate_redis_i64("COUNT", c)?
+        count_str = "$c"
+    }
+    let idle_str = "$min_idle_ms"
+    let argc: u64 = if count is .Some(_) { 8 } else { 6 }
+    let total = resp_array_header_len(argc)
+    total = checked_budget_add(total, checked_bulk_wire_len(10)?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(stream.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(group.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(consumer.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(idle_str.len())?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(norm_start.len())?, MAX_RESP_CMD_BYTES)?
+    if count is .Some(_) {
+        total = checked_budget_add(total, checked_bulk_wire_len(5)?, MAX_RESP_CMD_BYTES)?
+        total = checked_budget_add(total, checked_bulk_wire_len(count_str.len())?, MAX_RESP_CMD_BYTES)?
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("*$argc\r\n")
+    push_resp_bulk_str(mut out, "XAUTOCLAIM")
+    push_resp_bulk_str(mut out, stream)
+    push_resp_bulk_str(mut out, group)
+    push_resp_bulk_str(mut out, consumer)
+    push_resp_bulk_str(mut out, idle_str)
+    push_resp_bulk_str(mut out, norm_start)
+    if count is .Some(_) {
+        push_resp_bulk_str(mut out, "COUNT")
+        push_resp_bulk_str(mut out, count_str)
+    }
+    out
+}

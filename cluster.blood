@@ -1,0 +1,417 @@
+namespace redis_ext
+
+/// CRC16-CCITT (XMODEM: poly `0x1021`, init `0x0000`, no reflect/xorout) over a byte subrange
+/// in O(1) auxiliary space per Redis Cluster spec.
+/// Official test vector: `crc16_xmodem("123456789") == 0x31C3`.
+priv fn crc16_xmodem_range(data: [u8], start: u64, end: u64) -> u16 {
+    let crc: u16 = 0u16
+    let i = start
+    while i < end {
+        let b = data[i]
+        crc = crc ^ (b.to_u16() << 8u16)
+        for _ in 0..8 {
+            if (crc & 0x8000u16) != 0u16 {
+                crc = (crc << 1u16) ^ 0x1021u16
+            } else {
+                crc = crc << 1u16
+            }
+        }
+        i += 1
+    }
+    crc
+}
+
+/// CRC16-CCITT (XMODEM) over all bytes of `data`.
+pub fn crc16_xmodem(data: [u8]) -> u16 {
+    crc16_xmodem_range(data, 0, data.len())
+}
+
+/// Compute the Redis Cluster hash slot (`0..=16383`) for `key` with exact `{hashtag}` semantics
+/// and O(1) auxiliary space (no key copy):
+/// - Find the first `{` byte; if present, find the first `}` byte after it.
+/// - If there is at least 1 byte between `{` and `}`, hash only that substring.
+/// - Otherwise hash the entire key.
+pub fn hash_slot_bytes(key: [u8]) -> u16 {
+    let n = key.len()
+    let open: Option<u64> = .None
+    for i in 0..n {
+        if key[i] == 123 { // '{'
+            open = .Some(i)
+            break
+        }
+    }
+    let slice_start: u64 = 0
+    let slice_end: u64 = n
+    if open is .Some(s) {
+        let close: Option<u64> = .None
+        for j in (s + 1)..n {
+            if key[j] == 125 { // '}'
+                close = .Some(j)
+                break
+            }
+        }
+        if close is .Some(e) {
+            if e > s + 1 {
+                slice_start = s + 1
+                slice_end = e
+            }
+        }
+    }
+    crc16_xmodem_range(key, slice_start, slice_end) & 0x3fffu16
+}
+
+/// Compute the Redis Cluster hash slot (`0..=16383`) for a UTF-8 `key`.
+pub fn hash_slot(key: str) -> u16 {
+    hash_slot_bytes(std.bytes.of_str(key).view_of())
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_ipv4_literal(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3 { return false }
+        // Reject leading zeros (e.g. "01") to prevent octal ambiguity.
+        if p.len() > 1 && p.byte(0) == 48 { return false }
+        let v: u64 = 0
+        for i in 0..p.len() {
+            let b = p.byte(i)
+            if b < 48 || b > 57 { return false }
+            v = v * 10 + (b - 48).to_u64()
+        }
+        if v > 255 { return false }
+    }
+    true
+}
+
+priv fn is_ipv6_literal(host: str) -> bool {
+    if host.is_empty() || host.len() > 45 { return false }
+    // Count "::" occurrences (at most 1) and validate hex groups (1..=4 hex digits).
+    let double_colon: u64 = 0
+    let i: u64 = 0
+    let n = host.len()
+    let groups: u64 = 0
+    while i < n {
+        if host.byte(i) == 58 {
+            if i + 1 < n && host.byte(i + 1) == 58 {
+                double_colon += 1
+                if double_colon > 1 { return false }
+                i += 2
+                if i < n && host.byte(i) == 58 { return false } // ":::"
+                continue
+            }
+            if i == 0 || i + 1 == n { return false } // leading or trailing single ':'
+            i += 1
+            continue
+        }
+        let g_start = i
+        while i < n && host.byte(i) != 58 {
+            if !is_hex_digit(host.byte(i)) { return false }
+            i += 1
+        }
+        let g_len = i - g_start
+        if g_len == 0 || g_len > 4 { return false }
+        groups += 1
+    }
+    if double_colon == 0 {
+        groups == 8
+    } else {
+        groups < 8
+    }
+}
+
+priv fn is_valid_hostname(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    // Reject all-numeric dotted strings (which look like malformed IPv4 such as 999.999.999.999).
+    let all_digits_or_dot = for i in 0..host.len() {
+        let b = host.byte(i)
+        if !((b >= 48 && b <= 57) || b == 46) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_digits_or_dot { return false }
+
+    let labels = host.split(".")
+    for lbl in labels {
+        if lbl.is_empty() || lbl.len() > 63 { return false }
+        if lbl.byte(0) == 45 || lbl.byte(lbl.len() - 1) == 45 { return false }
+        for i in 0..lbl.len() {
+            let b = lbl.byte(i)
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Validate a standalone Redis Cluster node address (`ipv4:port`, `[ipv6]:port`, or `hostname:port`,
+/// port `1..=65535`). Rejects malformed IPs, unbalanced brackets, whitespace, and control bytes.
+pub fn validate_node_addr(addr: str) fails { Error } {
+    if addr.is_empty() || addr.len() > MAX_ADDR_BYTES {
+        fail .InvalidAddress("node address length out of range 1..=$MAX_ADDR_BYTES")
+    }
+    for i in 0..addr.len() {
+        let b = addr.byte(i)
+        if b <= 32 || b >= 127 {
+            fail .InvalidAddress("node address must contain only printable non-whitespace ASCII")
+        }
+    }
+    let colon_idx: Option<u64> = .None
+    for i in 0..addr.len() {
+        if addr.byte(i) == 58 {
+            colon_idx = .Some(i)
+        }
+    }
+    let .Some(ci) = colon_idx else {
+        fail .InvalidAddress("node address missing ':port'")
+    }
+    if ci == 0 || ci + 1 >= addr.len() {
+        fail .InvalidAddress("node address has empty host or port")
+    }
+    let host_part = addr[0..ci].clone()
+    if host_part.byte(0) == 91 {
+        if host_part.len() < 3 || host_part.byte(host_part.len() - 1) != 93 {
+            fail .InvalidAddress("malformed bracketed IPv6 address")
+        }
+        let inner = host_part[1..(host_part.len() - 1)].clone()
+        if !is_ipv6_literal(inner) {
+            fail .InvalidAddress("invalid IPv6 literal in node address")
+        }
+    } else {
+        if host_part.contains("[") || host_part.contains("]") || host_part.contains(":") {
+            fail .InvalidAddress("invalid host syntax in node address")
+        }
+        if !is_ipv4_literal(host_part) && !is_valid_hostname(host_part) {
+            fail .InvalidAddress("host must be a valid IPv4 literal or RFC 1123 hostname")
+        }
+    }
+    let port = parse_u64_exact(addr[(ci + 1)..addr.len()].clone()) catch {
+        _ => fail .InvalidAddress("invalid numeric port in node address")
+    }
+    if port == 0 || port > 65535 {
+        fail .InvalidAddress("port out of range 1..=65535")
+    }
+}
+
+/// Endpoint carried by a Redis Cluster `MOVED` or `ASK` redirection.
+/// Redis permits empty-host redirects (`:6380`) meaning "reuse the current peer host on port 6380".
+@derive(Eq, Show)
+pub enum RedirectEndpoint {
+    Explicit(str),
+    InheritPeer(u16),
+}
+
+/// Resolve a `RedirectEndpoint` into a validated standalone `host:port` node address.
+pub fn RedirectEndpoint.resolve(ep: RedirectEndpoint, peer_host: str) -> str fails { Error } {
+    match ep {
+        .Explicit(addr) => {
+            validate_node_addr(addr)?
+            addr.clone()
+        }
+        .InheritPeer(port) => {
+            let formatted = if peer_host.contains(":") && !peer_host.starts_with("[") {
+                "[$peer_host]:$port"
+            } else {
+                "$peer_host:$port"
+            }
+            validate_node_addr(formatted)?
+            formatted
+        }
+    }
+}
+
+/// Parsed Redis Cluster redirection (`MOVED <slot> <endpoint>` or `ASK <slot> <endpoint>`).
+@derive(Eq, Show)
+pub enum ClusterRedirect {
+    Moved { slot: u16, endpoint: RedirectEndpoint },
+    Ask { slot: u16, endpoint: RedirectEndpoint },
+}
+
+/// Parse a decoded Redis Cluster `MOVED` or `ASK` error payload (with or without leading `-`,
+/// bounded to `MAX_REDIRECT_BYTES` before any cloning or splitting).
+pub fn parse_redirect(raw: str) -> ClusterRedirect fails { Error } {
+    if raw.is_empty() || raw.len() > MAX_REDIRECT_BYTES {
+        fail .InvalidRedirect("redirect message length out of valid range")
+    }
+    let s = if raw.starts_with("-") { raw[1..raw.len()].clone() } else { raw.clone() }
+    let parts = s.split(" ")
+    if parts.len() != 3 {
+        fail .InvalidRedirect("redirect must have exactly 3 space-separated fields")
+    }
+    let kind = parts[0]
+    if kind != "MOVED" && kind != "ASK" {
+        fail .InvalidRedirect("expected MOVED or ASK prefix")
+    }
+    let slot_u64 = parse_u64_exact(parts[1]) catch {
+        _ => fail .InvalidRedirect("invalid slot number in redirect")
+    }
+    if slot_u64 >= 16384 {
+        fail .InvalidRedirect("redirect slot out of range 0..=16383")
+    }
+    let addr = parts[2].clone()
+    let endpoint = if addr.starts_with(":") {
+        let port = parse_u64_exact(addr[1..addr.len()].clone()) catch {
+            _ => fail .InvalidAddress("invalid port in empty-host redirect")
+        }
+        if port == 0 || port > 65535 {
+            fail .InvalidAddress("port out of range 1..=65535")
+        }
+        RedirectEndpoint.InheritPeer(port.to_u16())
+    } else {
+        validate_node_addr(addr)?
+        RedirectEndpoint.Explicit(addr)
+    }
+    if kind == "MOVED" {
+        .Moved { slot: slot_u64.to_u16(), endpoint: endpoint }
+    } else {
+        .Ask { slot: slot_u64.to_u16(), endpoint: endpoint }
+    }
+}
+
+/// Bounded 16384-slot Redis Cluster routing table (`caps: []`).
+/// - `MOVED` updates the table permanently for that slot.
+/// - `ASK` returns the target address for a one-shot retry (`ASKING` + command on the same
+///   target connection without intervening commands) WITHOUT mutating the slot table.
+pub struct SlotTable {
+    priv slots: Vec<Option<str>>,
+    priv covered: u64,
+}
+
+impl std.Show for SlotTable {
+    fn show(t: SlotTable, mut out: str) {
+        out.push("SlotTable { covered_slots: ${t.covered}/16384 }")
+    }
+}
+
+pub fn SlotTable.new() -> SlotTable {
+    let v = Vec.with_capacity<Option<str>>(16384)
+    for _ in 0..16384 {
+        v.push(.None)
+    }
+    SlotTable { slots: v, covered: 0 }
+}
+
+pub fn SlotTable.covered_slots(t: SlotTable) -> u64 {
+    t.covered
+}
+
+/// Assign inclusive slot range `start..=end` (`0 <= start <= end <= 16383`) to `node_addr`.
+pub fn SlotTable.assign_range(
+    mut t: SlotTable,
+    start: u16,
+    end: u16,
+    node_addr: str,
+) fails { Error } {
+    if start > end || end >= CLUSTER_SLOTS {
+        fail .InvalidArgument("slot range must satisfy 0 <= start <= end <= 16383")
+    }
+    validate_node_addr(node_addr)?
+    let i = start.to_u64()
+    let hi = end.to_u64()
+    while i <= hi {
+        if t.slots[i] is .None {
+            t.covered += 1
+        }
+        t.slots[i] = .Some(node_addr.clone())
+        i += 1
+    }
+}
+
+/// Look up the node address currently owning `slot` (`0..=16383`).
+pub fn SlotTable.route_slot(t: SlotTable, slot: u16) -> Option<str> {
+    if slot >= CLUSTER_SLOTS {
+        return .None
+    }
+    t.slots[slot.to_u64()].clone()
+}
+
+/// Look up the node address currently owning `key` (via `hash_slot(key)`).
+pub fn SlotTable.route_key(t: SlotTable, key: str) -> Option<str> {
+    t.route_slot(hash_slot(key))
+}
+
+/// Result of applying a cluster redirect.
+@derive(Eq, Show)
+pub struct RedirectDecision {
+    pub target_addr: str,
+    pub needs_asking: bool,
+}
+
+/// Bounded hop counter preventing infinite Redis Cluster `MOVED`/`ASK` redirect loops.
+@derive(Copy, Eq, Show)
+pub struct RedirectTracker {
+    priv hops: u64,
+    priv max_hops: u64,
+}
+
+pub fn RedirectTracker.new(max_hops: u64 = DEFAULT_MAX_REDIRECTS) -> RedirectTracker fails { Error } {
+    if max_hops == 0 || max_hops > HARD_MAX_REDIRECTS {
+        fail .InvalidArgument("max_hops must be in 1..=$HARD_MAX_REDIRECTS")
+    }
+    RedirectTracker { hops: 0, max_hops: max_hops }
+}
+
+pub fn RedirectTracker.hops(rt: RedirectTracker) -> u64 {
+    rt.hops
+}
+
+/// Record one redirect hop; fails with `Error.TooManyRedirects` once `max_hops` is exceeded.
+pub fn RedirectTracker.record_hop(mut rt: RedirectTracker) fails { Error } {
+    if rt.hops >= rt.max_hops {
+        fail .TooManyRedirects { hops: rt.hops + 1, max: rt.max_hops }
+    }
+    rt.hops += 1
+}
+
+/// Integrated bounded redirect handler: verifies `expected_slot`, records a hop against `tracker`,
+/// resolves `InheritPeer` against `peer_host`, updates `SlotTable` on `MOVED` (leaving it unchanged
+/// on `ASK`), and returns the `RedirectDecision`.
+pub fn SlotTable.handle_redirect(
+    mut t: SlotTable,
+    mut tracker: RedirectTracker,
+    expected_slot: u16,
+    redirect: ClusterRedirect,
+    peer_host: str,
+) -> RedirectDecision fails { Error } {
+    tracker.record_hop()?
+    match redirect {
+        .Moved { slot, endpoint } => {
+            if slot != expected_slot || slot >= CLUSTER_SLOTS {
+                fail .InvalidRedirect("MOVED slot does not match expected command slot")
+            }
+            let addr = endpoint.resolve(peer_host)?
+            let idx = slot.to_u64()
+            if t.slots[idx] is .None {
+                t.covered += 1
+            }
+            t.slots[idx] = .Some(addr.clone())
+            RedirectDecision { target_addr: addr, needs_asking: false }
+        }
+        .Ask { slot, endpoint } => {
+            if slot != expected_slot || slot >= CLUSTER_SLOTS {
+                fail .InvalidRedirect("ASK slot does not match expected command slot")
+            }
+            let addr = endpoint.resolve(peer_host)?
+            RedirectDecision { target_addr: addr, needs_asking: true }
+        }
+    }
+}
+
+/// Encode `ASKING\r\n` RESP command (`*1\r\n$6\r\nASKING\r\n`).
+pub fn encode_asking() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str("*1\r\n$$6\r\nASKING\r\n")
+    out
+}
+
+/// Encode `CLUSTER SLOTS` RESP command (`*2\r\n$7\r\nCLUSTER\r\n$5\r\nSLOTS\r\n`).
+pub fn encode_cluster_slots() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("*2\r\n$$7\r\nCLUSTER\r\n$$5\r\nSLOTS\r\n")
+    out
+}

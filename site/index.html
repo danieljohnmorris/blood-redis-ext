@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blood-redis-ext — Pure-Blood Redis Cluster, Streams &amp; RESP3 Tracking</title>
+  <meta name="description" content="Pure-Blood, caps: [], zero-FFI Redis Cluster CRC16 slot routing & MOVED/ASK state machine, Redis Streams RESP encoders, and RESP3 CLIENT TRACKING L1 cache invalidation.">
+  <meta name="theme-color" content="#090909">
+  <link rel="icon" href="drop.svg" type="image/svg+xml">
+  <meta property="og:title" content="blood-redis-ext">
+  <meta property="og:description" content="Pure-Blood, caps: [], zero-FFI Redis Cluster, Streams & RESP3 CLIENT TRACKING companion for Blood v0.0.26.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <svg width="0" height="0" class="ink-defs" aria-hidden="true">
+    <filter id="bs-stamp-ink" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"></feTurbulence>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="2.6" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+    </filter>
+  </svg>
+  <div class="stack-bar">
+    <div class="stack-bar-inner">
+      <span class="stack-brand" aria-hidden="true"><span class="stack-dot"></span></span>
+      <nav class="stack-links">
+        <a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://danieljohnmorris.github.io/blood-nats/">blood-nats</a> <a href="https://danieljohnmorris.github.io/blood-redis-ext/" class="active">blood-redis-ext</a> <a href="https://blood.so">blood.so</a> <a href="https://blood-lang.org">blood-lang.org</a>
+      </nav>
+    </div>
+  </div>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="logo" href="index.html"><span>blood-redis-ext</span><span class="logo-ver">main</span></a>
+      <nav class="nav-links">
+        <a href="index.html" class="current">Overview</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#guarantees">Guarantees</a>
+        <a href="https://github.com/danieljohnmorris/blood-redis-ext" class="nav-cta">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <h1>Redis Cluster, Streams &amp; Tracking, <span class="ink-stamp">zero FFI</span>.</h1>
+          <p class="lead">Pure-Blood, <code>caps: []</code> companion to <code>pkg/redis</code>: <strong>CRC16-XMODEM <code>{hashtag}</code> slot routing, <code>MOVED</code>/<code>ASK</code> state machine, typed Redis Streams encoders, and a bounded RESP3 <code>CLIENT TRACKING</code> L1 cache</strong>.</p>
+          <div class="hero-actions">
+            <div class="install-cmd">
+              <span>$ blood pkg add github:danieljohnmorris/blood-redis-ext</span>
+              <button type="button" data-copy="blood pkg add github:danieljohnmorris/blood-redis-ext">Copy</button>
+            </div>
+            <a class="btn-secondary" href="https://github.com/danieljohnmorris/blood-redis-ext">View source</a>
+          </div>
+        </div>
+        <ul class="ledger">
+          <li><span class="ledger-key">Capabilities</span><span class="ledger-val"><strong><code>caps: []</code></strong> · deterministic, testable, zero C/CRT FFI</span></li>
+          <li><span class="ledger-key">Cluster</span><span class="ledger-val"><strong>CRC16-XMODEM</strong> (<code>0x31C3</code> vector) · 16,384-slot table · <code>MOVED</code>/<code>ASK</code> + hop bounds</span></li>
+          <li><span class="ledger-key">Streams &amp; L1</span><span class="ledger-val"><strong><code>XADD</code>/<code>XREADGROUP</code>/<code>XACK</code>/<code>XAUTOCLAIM</code></strong> · bounded RESP3 <code>CLIENT TRACKING</code> cache</span></li>
+          <li><span class="ledger-key">Verification</span><span class="ledger-val"><strong>Linux + macOS CI</strong> · <code>0 lint findings</code> · scrubbed release tests</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <div class="container">
+      <h2 id="quickstart">Quickstart</h2>
+      <div class="code-tabs">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn" role="tab" aria-selected="true" data-tab="cluster">Cluster Routing</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="streams">Redis Streams</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="tracking">RESP3 Tracking L1</button>
+        </div>
+        <div class="tab-panel active" data-panel="cluster">
+<pre>let slot = redis_ext.hash_slot(&quot;{user:42}:profile&quot;)
+let table = redis_ext.SlotTable.new()
+table.assign_range(0u16, 16383u16, &quot;127.0.0.1:6379&quot;)?
+
+let redir = redis_ext.parse_redirect(&quot;-MOVED 3999 127.0.0.1:6381&quot;)?
+let decision = table.apply_redirect(redir)? // MOVED updates table; ASK preserves it</pre>
+        </div>
+        <div class="tab-panel" data-panel="streams">
+<pre>let cmd = redis_ext.encode_xadd(
+    &quot;orders&quot;,
+    .Auto,
+    [redis_ext.StreamField { name: &quot;id&quot;, value: std.bytes.of_str(&quot;42&quot;) }],
+    .Approx(1000),
+)?
+let xrg = redis_ext.encode_xreadgroup(
+    &quot;workers&quot;, &quot;c1&quot;, [redis_ext.StreamCursor { stream: &quot;orders&quot;, id: &quot;&gt;&quot; }], .Some(10), .Some(5000), false
+)?</pre>
+        </div>
+        <div class="tab-panel" data-panel="tracking">
+<pre>let on_cmd = redis_ext.encode_client_tracking_on(redis_ext.TrackingConfig {
+    mode: .Broadcast, prefixes: [&quot;user:&quot;], noloop: true
+})?
+let cache = redis_ext.TrackingCache.new(4096, 16_777_216)?
+cache.put(&quot;user:42&quot;, payload, now_ms, 60_000)
+cache.apply_invalidation(.Some([&quot;user:42&quot;])) // or .None for flush-all</pre>
+        </div>
+      </div>
+
+      <h2 id="guarantees">Guarantees</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Guarantee</th><th>Implementation</th><th>Status</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Spec-Exact CRC16 &amp; Hashtags</strong></td><td>Verified against official <code>0x31C3</code> vector and empty/nested <code>{}</code> rules</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>MOVED vs ASK Isolation</strong></td><td><code>MOVED</code> updates <code>SlotTable</code>; <code>ASK</code> returns <code>needs_asking: true</code> without mutating slots</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Binary-Safe Streams RESP</strong></td><td>Bulk-string length framing with 16 MiB command ceiling and strict <code>StreamId</code> parsing</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Bounded L1 Tracking Cache</strong></td><td>Enforces both <code>max_entries</code> and <code>max_total_bytes</code> with FIFO eviction &amp; flush-all push support</td><td><span class="badge-ok">Tested</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <strong>Reproduce locally:</strong> <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> on Blood <code>v0.0.26</code>.
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>blood-redis-ext</strong> · Pure Blood v0.0.26 · MIT License · Copyright &copy; 2026 Daniel John Morris</div>
+      <div class="footer-stack"><a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://danieljohnmorris.github.io/blood-nats/">blood-nats</a> <a href="https://danieljohnmorris.github.io/blood-redis-ext/">blood-redis-ext</a> <a href="https://blood.so">blood.so</a></div>
+    </div>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,410 @@
+namespace redis_ext
+
+/// Mode for Redis RESP3 `CLIENT TRACKING`.
+@derive(Copy, Eq, Show)
+pub enum TrackingMode {
+    Default,
+    Broadcast,
+    OptIn,
+    OptOut,
+}
+
+/// Configuration for `encode_client_tracking_on`.
+/// `noloop` defaults to `false` so local writes on the same tracked connection still receive
+/// server-side invalidations unless the caller explicitly opts in and invalidates locally.
+@derive(Eq, Show)
+pub struct TrackingConfig {
+    pub mode: TrackingMode = .Default,
+    pub prefixes: Vec<str> = [],
+    pub redirect_client_id: Option<u64> = .None,
+    pub noloop: bool = false,
+}
+
+/// Two-pass RESP encoder for `CLIENT TRACKING ON [REDIRECT <id>] [PREFIX <p> ...] [BCAST] [OPTIN|OPTOUT] [NOLOOP]`.
+/// Rejects overlapping or duplicate broadcast prefixes per Redis `CLIENT TRACKING` rules.
+pub fn encode_client_tracking_on(cfg: TrackingConfig) -> std.bytes.Bytes fails { Error } {
+    if !cfg.prefixes.is_empty() && cfg.mode != .Broadcast {
+        fail .InvalidArgument("PREFIX is only valid with TrackingMode.Broadcast (BCAST)")
+    }
+    if cfg.prefixes.len() > 64 {
+        fail .LimitExceeded("CLIENT TRACKING supports at most 64 prefixes")
+    }
+    let redir_str = ""
+    if cfg.redirect_client_id is .Some(cid) {
+        if cid == 0 || cid > MAX_REDIS_I64 {
+            fail .InvalidArgument("REDIRECT client_id must be in 1..=$MAX_REDIS_I64")
+        }
+        redir_str = "$cid"
+    }
+    // Validate prefix bounds and reject overlapping/duplicate broadcast prefixes.
+    let n_pref = cfg.prefixes.len()
+    for i in 0..n_pref {
+        let pi = cfg.prefixes[i]
+        if pi.len() > MAX_KEY_BYTES {
+            fail .InvalidArgument("tracking prefix exceeds MAX_KEY_BYTES")
+        }
+        for j in (i + 1)..n_pref {
+            let pj = cfg.prefixes[j]
+            if pi.starts_with(pj) || pj.starts_with(pi) {
+                fail .InvalidArgument("overlapping or duplicate CLIENT TRACKING PREFIX is forbidden by Redis")
+            }
+        }
+    }
+
+    let mode_tok: Option<str> = match cfg.mode {
+        .Default => .None
+        .Broadcast => .Some("BCAST")
+        .OptIn => .Some("OPTIN")
+        .OptOut => .Some("OPTOUT")
+    }
+    let argc: u64 = 3 +
+        (if cfg.redirect_client_id is .Some(_) { 2 } else { 0 }) +
+        (if mode_tok is .Some(_) { 1 } else { 0 }) +
+        n_pref * 2 +
+        (if cfg.noloop { 1 } else { 0 })
+
+    let total = resp_array_header_len(argc)
+    total = checked_budget_add(total, checked_bulk_wire_len(6)?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(8)?, MAX_RESP_CMD_BYTES)?
+    total = checked_budget_add(total, checked_bulk_wire_len(2)?, MAX_RESP_CMD_BYTES)?
+    if cfg.redirect_client_id is .Some(_) {
+        total = checked_budget_add(total, checked_bulk_wire_len(8)?, MAX_RESP_CMD_BYTES)?
+        total = checked_budget_add(total, checked_bulk_wire_len(redir_str.len())?, MAX_RESP_CMD_BYTES)?
+    }
+    if mode_tok is .Some(mt) {
+        total = checked_budget_add(total, checked_bulk_wire_len(mt.len())?, MAX_RESP_CMD_BYTES)?
+    }
+    for p in cfg.prefixes {
+        total = checked_budget_add(total, checked_bulk_wire_len(6)?, MAX_RESP_CMD_BYTES)?
+        total = checked_budget_add(total, checked_bulk_wire_len(p.len())?, MAX_RESP_CMD_BYTES)?
+    }
+    if cfg.noloop {
+        total = checked_budget_add(total, checked_bulk_wire_len(6)?, MAX_RESP_CMD_BYTES)?
+    }
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("*$argc\r\n")
+    push_resp_bulk_str(mut out, "CLIENT")
+    push_resp_bulk_str(mut out, "TRACKING")
+    push_resp_bulk_str(mut out, "ON")
+    if cfg.redirect_client_id is .Some(_) {
+        push_resp_bulk_str(mut out, "REDIRECT")
+        push_resp_bulk_str(mut out, redir_str)
+    }
+    if mode_tok is .Some(mt) {
+        push_resp_bulk_str(mut out, mt)
+    }
+    for p in cfg.prefixes {
+        push_resp_bulk_str(mut out, "PREFIX")
+        push_resp_bulk_str(mut out, p)
+    }
+    if cfg.noloop {
+        push_resp_bulk_str(mut out, "NOLOOP")
+    }
+    out
+}
+
+/// Encode `CLIENT TRACKING OFF`.
+pub fn encode_client_tracking_off() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(48)
+    out.push_str("*3\r\n$$6\r\nCLIENT\r\n$$8\r\nTRACKING\r\n$$3\r\nOFF\r\n")
+    out
+}
+
+/// Cache statistics for `TrackingCache`.
+@derive(Copy, Eq, Show)
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub invalidations: u64,
+    pub evictions: u64,
+    pub entries: u64,
+    pub total_bytes: u64,
+    pub order_nodes: u64,
+}
+
+/// Token issued by `TrackingCache.begin_read()` so an invalidation arriving while a Redis read
+/// is in flight prevents `commit_read()` from caching a stale value.
+@derive(Eq)
+pub struct ReadToken {
+    priv key: str,
+    priv epoch: u64,
+}
+
+impl std.Show for ReadToken {
+    fn show(t: ReadToken, mut out: str) {
+        out.push("ReadToken { epoch: ${t.epoch} }")
+    }
+}
+
+@derive(Eq)
+priv struct OrderNode {
+    key: str,
+    prev: Option<u64>,
+    next: Option<u64>,
+    alive: bool,
+}
+
+@derive(Eq)
+priv struct CacheEntry {
+    value: Vec<u8>,
+    expires_at_ms: u64,
+    size_bytes: u64,
+    node_idx: u64,
+}
+
+/// Bounded L1 cache designed for Redis RESP3 `CLIENT TRACKING` push invalidations (`caps: []`).
+/// - Uses an indexed doubly-linked FIFO node pool with O(1) unlink on replacement, expiration,
+///   invalidation, and eviction (`nodes.len() <= max_entries`, `live_nodes == entries.len()`).
+/// - Enforces `MAX_KEY_BYTES`, `max_entries`, and `max_total_bytes` (counting key + value bytes).
+/// - Supports race-free in-flight reads via `begin_read()` / `commit_read()`, targeted invalidation
+///   (`apply_invalidation`), and full flush (`invalidate_all()` / `apply_invalidation(.None)`).
+/// - Rejects overflowing TTLs so every successful insert has a strictly positive lifetime.
+pub struct TrackingCache {
+    priv max_entries: u64,
+    priv max_total_bytes: u64,
+    priv total_bytes: u64,
+    priv entries: Map<str, CacheEntry>,
+    priv nodes: Vec<OrderNode>,
+    priv free_nodes: Vec<u64>,
+    priv head: Option<u64>,
+    priv tail: Option<u64>,
+    priv inv_epoch: u64,
+    priv hits: u64,
+    priv misses: u64,
+    priv invalidations: u64,
+    priv evictions: u64,
+}
+
+impl std.Show for TrackingCache {
+    fn show(c: TrackingCache, mut out: str) {
+        out.push("TrackingCache { entries: ${c.entries.len()}, total_bytes: ${c.total_bytes}/${c.max_total_bytes}, hits: ${c.hits}, misses: ${c.misses}, invalidations: ${c.invalidations} }")
+    }
+}
+
+pub fn TrackingCache.new(
+    max_entries: u64 = 4096,
+    max_total_bytes: u64 = 16_777_216,
+) -> TrackingCache fails { Error } {
+    if max_entries == 0 || max_entries > MAX_TRACKING_ENTRIES {
+        fail .InvalidArgument("max_entries must be in 1..=$MAX_TRACKING_ENTRIES")
+    }
+    if max_total_bytes < 64 || max_total_bytes > 268_435_456 {
+        fail .InvalidArgument("max_total_bytes must be in 64..=268435456")
+    }
+    TrackingCache {
+        max_entries: max_entries
+        max_total_bytes: max_total_bytes
+        total_bytes: 0
+        entries: Map.new<str, CacheEntry>()
+        nodes: []
+        free_nodes: []
+        head: .None
+        tail: .None
+        inv_epoch: 1
+        hits: 0
+        misses: 0
+        invalidations: 0
+        evictions: 0
+    }
+}
+
+priv fn unlink_node(mut c: TrackingCache, idx: u64) {
+    let prev = c.nodes[idx].prev
+    let next = c.nodes[idx].next
+    match prev {
+        .Some(p) => { c.nodes[p].next = next }
+        .None => { c.head = next }
+    }
+    match next {
+        .Some(n) => { c.nodes[n].prev = prev }
+        .None => { c.tail = prev }
+    }
+    c.nodes[idx] = OrderNode { key: "", prev: .None, next: .None, alive: false }
+    c.free_nodes.push(idx)
+}
+
+priv fn push_tail_node(mut c: TrackingCache, key: str) -> u64 {
+    let popped = try { c.free_nodes.pop()? }
+    let idx: u64 = match popped {
+        .Ok(reused) => {
+            c.nodes[reused] = OrderNode { key: key.clone(), prev: c.tail, next: .None, alive: true }
+            reused
+        }
+        .Err(_) => {
+            let new_idx = c.nodes.len()
+            c.nodes.push(OrderNode { key: key.clone(), prev: c.tail, next: .None, alive: true })
+            new_idx
+        }
+    }
+    match c.tail {
+        .Some(t) => { c.nodes[t].next = .Some(idx) }
+        .None => { c.head = .Some(idx) }
+    }
+    c.tail = .Some(idx)
+    idx
+}
+
+priv fn evict_oldest(mut c: TrackingCache) -> bool {
+    let .Some(h) = c.head else { return false }
+    let key = c.nodes[h].key.clone()
+    unlink_node(mut c, h)
+    if c.entries.lookup(key) is .Some(entry) {
+        c.entries.remove(key)
+        c.total_bytes -= entry.size_bytes
+        c.evictions += 1
+        return true
+    }
+    false
+}
+
+/// Begin a tracked read for `key`, returning a `ReadToken` bound to this cache's current
+/// invalidation epoch (tokens must only be committed to the originating `TrackingCache` instance).
+/// Fails if `key` is empty or exceeds `MAX_KEY_BYTES` before cloning.
+pub fn TrackingCache.begin_read(c: TrackingCache, key: str) -> ReadToken fails { Error } {
+    if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        fail .InvalidArgument("cache key length must be 1..=$MAX_KEY_BYTES")
+    }
+    ReadToken { key: key.clone(), epoch: c.inv_epoch }
+}
+
+/// Commit a tracked read result into the cache ONLY if no invalidation occurred since `begin_read()`.
+pub fn TrackingCache.commit_read(
+    mut c: TrackingCache,
+    token: ReadToken,
+    value: [u8],
+    now_ms: u64,
+    ttl_ms: u64,
+) -> bool {
+    if token.epoch != c.inv_epoch {
+        return false
+    }
+    c.put(token.key, value, now_ms, ttl_ms)
+}
+
+/// Insert or replace a cached entry with TTL `ttl_ms` (relative to `now_ms`).
+/// Returns `false` (without mutating cache) if `key` is empty or `> MAX_KEY_BYTES`, `ttl_ms == 0`,
+/// `now_ms + ttl_ms` overflows `u64`, or `key.len() + value.len() > max_total_bytes`.
+pub fn TrackingCache.put(
+    mut c: TrackingCache,
+    key: str,
+    value: [u8],
+    now_ms: u64,
+    ttl_ms: u64,
+) -> bool {
+    if key.is_empty() || key.len() > MAX_KEY_BYTES || ttl_ms == 0 {
+        return false
+    }
+    if now_ms > std.u64.MAX - ttl_ms {
+        return false
+    }
+    if key.len() > c.max_total_bytes || value.len() > c.max_total_bytes - key.len() {
+        return false
+    }
+    let entry_size = key.len() + value.len()
+    let expires_at = now_ms + ttl_ms
+
+    // Remove existing entry and unlink its FIFO node in O(1) if updating.
+    if c.entries.lookup(key) is .Some(prev) {
+        let old_idx = prev.node_idx
+        let old_size = prev.size_bytes
+        c.entries.remove(key)
+        c.total_bytes -= old_size
+        unlink_node(mut c, old_idx)
+    }
+
+    while c.entries.len() >= c.max_entries || c.total_bytes > c.max_total_bytes - entry_size {
+        if !evict_oldest(mut c) {
+            break
+        }
+    }
+    if c.entries.len() >= c.max_entries || c.total_bytes > c.max_total_bytes - entry_size {
+        return false
+    }
+
+    let val_vec = Vec.with_capacity<u8>(value.len())
+    for b in value {
+        val_vec.push(b)
+    }
+    let idx = push_tail_node(mut c, key)
+    c.entries.insert(key.clone(), CacheEntry {
+        value: val_vec
+        expires_at_ms: expires_at
+        size_bytes: entry_size
+        node_idx: idx
+    })
+    c.total_bytes += entry_size
+    true
+}
+
+/// Look up `key` at monotonic timestamp `now_ms`, automatically expiring stale entries in O(1).
+pub fn TrackingCache.get(mut c: TrackingCache, key: str, now_ms: u64) -> Option<Vec<u8>> {
+    let .Some(entry) = c.entries.lookup(key) else {
+        c.misses += 1
+        return .None
+    }
+    if now_ms >= entry.expires_at_ms {
+        let old_idx = entry.node_idx
+        let old_size = entry.size_bytes
+        c.entries.remove(key)
+        c.total_bytes -= old_size
+        unlink_node(mut c, old_idx)
+        c.misses += 1
+        return .None
+    }
+    c.hits += 1
+    .Some(entry.value.clone())
+}
+
+/// Convenience wrapper for full-cache invalidation (equivalent to `apply_invalidation(.None)`).
+pub fn TrackingCache.invalidate_all(mut c: TrackingCache) -> u64 {
+    c.apply_invalidation(.None)
+}
+
+/// Apply a Redis RESP3 `invalidate` push frame (`Option<[str]>`):
+/// - `.Some(keys)`: removes each listed key in O(1) and bumps the invalidation epoch.
+/// - `.None`: flush-all invalidation (`FLUSHDB`/`FLUSHALL` or server tracking reset).
+/// Returns the number of resident entries invalidated.
+pub fn TrackingCache.apply_invalidation(mut c: TrackingCache, keys: Option<[str]>) -> u64 {
+    c.inv_epoch += 1
+    match keys {
+        .None => {
+            let removed = c.entries.len()
+            c.entries = Map.new<str, CacheEntry>()
+            c.nodes = []
+            c.free_nodes = []
+            c.head = .None
+            c.tail = .None
+            c.total_bytes = 0
+            c.invalidations += removed
+            removed
+        }
+        .Some(list) => {
+            let removed: u64 = 0
+            for k in list {
+                if c.entries.lookup(k) is .Some(entry) {
+                    let old_idx = entry.node_idx
+                    let old_size = entry.size_bytes
+                    c.entries.remove(k)
+                    c.total_bytes -= old_size
+                    unlink_node(mut c, old_idx)
+                    removed += 1
+                }
+            }
+            c.invalidations += removed
+            removed
+        }
+    }
+}
+
+pub fn TrackingCache.stats(c: TrackingCache) -> CacheStats {
+    CacheStats {
+        hits: c.hits
+        misses: c.misses
+        invalidations: c.invalidations
+        evictions: c.evictions
+        entries: c.entries.len()
+        total_bytes: c.total_bytes
+        order_nodes: c.nodes.len()
+    }
+}

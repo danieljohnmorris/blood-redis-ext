@@ -1,0 +1,156 @@
+namespace redis_ext
+
+/// Total Redis Cluster hash slots (0..=16383).
+pub const CLUSTER_SLOTS: u16 = 16384u16
+/// Default maximum redirect hops before aborting a cluster redirect loop.
+pub const DEFAULT_MAX_REDIRECTS: u64 = 5
+/// Hard maximum redirect hops allowed.
+pub const HARD_MAX_REDIRECTS: u64 = 16
+/// Maximum node address string length in bytes.
+pub const MAX_ADDR_BYTES: u64 = 256
+/// Maximum raw redirect error line length (`-MOVED 16383 <256-byte-addr>` = 269 bytes).
+pub const MAX_REDIRECT_BYTES: u64 = 269
+/// Maximum Redis key/stream/group/consumer name length in bytes (512 KiB).
+pub const MAX_KEY_BYTES: u64 = 524_288
+/// Maximum signed 64-bit integer accepted by Redis numeric command options (`i64.MAX`).
+pub const MAX_REDIS_I64: u64 = 9_223_372_036_854_775_807
+/// Maximum field/value pairs per `XADD` command.
+pub const MAX_STREAM_FIELDS: u64 = 256
+/// Maximum streams per `XREADGROUP` command.
+pub const MAX_READ_STREAMS: u64 = 128
+/// Maximum IDs per `XACK` command.
+pub const MAX_ACK_IDS: u64 = 1024
+/// Maximum encoded RESP command frame size (16 MiB).
+pub const MAX_RESP_CMD_BYTES: u64 = 16_777_216
+/// Maximum tracked keys in a `TrackingCache`.
+pub const MAX_TRACKING_ENTRIES: u64 = 65_536
+
+/// Uniform error type for `blood-redis-ext` (safe structural `Show`).
+@derive(Eq)
+pub enum Error {
+    InvalidArgument(str),
+    InvalidAddress(str),
+    InvalidRedirect(str),
+    InvalidStreamId(str),
+    TooManyRedirects { hops: u64, max: u64 },
+    LimitExceeded(str),
+    EncodingError(str),
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .InvalidArgument(m) => out.push("InvalidArgument(${sanitize_diag(m, 96)})")
+            .InvalidAddress(m) => out.push("InvalidAddress(${sanitize_diag(m, 96)})")
+            .InvalidRedirect(m) => out.push("InvalidRedirect(${sanitize_diag(m, 96)})")
+            .InvalidStreamId(m) => out.push("InvalidStreamId(${sanitize_diag(m, 96)})")
+            .TooManyRedirects { hops, max } => out.push("TooManyRedirects { hops: $hops, max: $max }")
+            .LimitExceeded(m) => out.push("LimitExceeded(${sanitize_diag(m, 96)})")
+            .EncodingError(m) => out.push("EncodingError(${sanitize_diag(m, 96)})")
+        }
+    }
+}
+
+/// Sanitize diagnostic text (printable ASCII, bounded length).
+pub fn sanitize_diag(raw: str, max_len: u64) -> str {
+    let lim = if raw.len() < max_len { raw.len() } else { max_len }
+    let out = std.bytes.Bytes.with_capacity(lim)
+    for i in 0..lim {
+        let b = raw.byte(i)
+        if b >= 32 && b < 127 && b != 34 && b != 92 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(63)
+        }
+    }
+    let r = try { out.to_str()? }
+    match r {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+/// Strict, overflow-checked unsigned 64-bit ASCII decimal parser (bounded to 1..=20 digits).
+pub fn parse_u64_exact(raw: str) -> u64 fails { Error } {
+    if raw.is_empty() || raw.len() > 20 {
+        fail .InvalidArgument("expected 1..=20 digit unsigned integer")
+    }
+    let val: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 {
+            fail .InvalidArgument("invalid decimal digit")
+        }
+        let d = (b - 48).to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            fail .InvalidArgument("u64 overflow")
+        }
+        val = val * 10 + d
+    }
+    val
+}
+
+priv fn decimal_digits(n: u64) -> u64 {
+    if n == 0 { return 1 }
+    let v = n
+    let d: u64 = 0
+    while v > 0 {
+        d += 1
+        v = v / 10
+    }
+    d
+}
+
+/// Checked addition against `limit` without any unsigned subtraction underflow.
+priv fn checked_budget_add(cur: u64, add: u64, limit: u64) -> u64 fails { Error } {
+    if cur > limit || add > limit - cur {
+        fail .LimitExceeded("RESP command exceeds MAX_RESP_CMD_BYTES")
+    }
+    cur + add
+}
+
+/// Exact RESP bulk-string wire length (`$<digits>\r\n<payload>\r\n`) checked against `MAX_RESP_CMD_BYTES`.
+priv fn checked_bulk_wire_len(payload_len: u64) -> u64 fails { Error } {
+    let framing = 5 + decimal_digits(payload_len)
+    checked_budget_add(framing, payload_len, MAX_RESP_CMD_BYTES)?
+}
+
+/// Exact RESP array header length (`*<digits>\r\n`).
+priv fn resp_array_header_len(argc: u64) -> u64 {
+    3 + decimal_digits(argc)
+}
+
+/// Push a single RESP bulk string (`$<len>\r\n<bytes>\r\n`) directly into `out`.
+priv fn push_resp_bulk_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str("$$${s.len()}\r\n")
+    out.push_str(s)
+    out.push_str("\r\n")
+}
+
+/// Push a single binary RESP bulk string directly into `out`.
+priv fn push_resp_bulk_bytes(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_str("$$${b.len()}\r\n")
+    out.push_bytes(b)
+    out.push_str("\r\n")
+}
+
+/// Encode a RESP array of bulk-string byte arguments with exact, underflow-free `MAX_RESP_CMD_BYTES` preflight.
+pub fn encode_resp_cmd(args: [Vec<u8>]) -> std.bytes.Bytes fails { Error } {
+    if args.is_empty() {
+        fail .InvalidArgument("RESP command must have at least 1 argument")
+    }
+    let total = resp_array_header_len(args.len())
+    if total > MAX_RESP_CMD_BYTES {
+        fail .LimitExceeded("RESP command exceeds MAX_RESP_CMD_BYTES")
+    }
+    for a in args {
+        let blen = checked_bulk_wire_len(a.len())?
+        total = checked_budget_add(total, blen, MAX_RESP_CMD_BYTES)?
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("*${args.len()}\r\n")
+    for a in args {
+        push_resp_bulk_bytes(mut out, a.view_of())
+    }
+    out
+}
