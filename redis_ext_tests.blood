@@ -263,3 +263,29 @@ test "Regression: stale ReadToken after put(), cross-cache ReadToken isolation, 
     })?
     assert(disjoint.to_str()?.contains("PREFIX"))
 }
+
+test "property: Redis Cluster hash_slot bounds (< 16384), hash-tag equivalence, and StreamId round-trip" {
+    verify.property(seed: 202608, trials: 150) { mut t =>
+        let tags = ["user1", "acct42", "order9", "tenantA", "k"]
+        let tag = tags[t.pick(5)]
+        let p1 = "p${t.uint_span(0, 99)}"
+        let p2 = "q${t.uint_span(0, 99)}"
+        let s1 = "s${t.uint_span(0, 99)}"
+        let s2 = "r${t.uint_span(0, 99)}"
+        let slot1 = hash_slot("$p1{$tag}$s1")
+        let slot2 = hash_slot("$p2{$tag}$s2")
+        let tag_slot = hash_slot(tag)
+        slot1 < 16384 && slot1 == slot2 && slot1 == tag_slot
+    }
+
+    verify.property(seed: 202609, trials: 120) { mut t =>
+        let ms = t.uint_span(0, 1_000_000_000)
+        let seq = t.uint_span(0, 10_000)
+        let id = StreamId { ms: ms, seq: seq }
+        let formatted = id.format()
+        match try { StreamId.parse(formatted)? } {
+            .Ok(parsed) => parsed == id
+            .Err(_) => false
+        }
+    }
+}

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.2 — 2026-12-29
+
+### Added
+- **Property-based verification (`pkg/verify`):** Added 270 property trials verifying Redis Cluster `hash_slot` bounds (`< 16384`), `{tag}` hash-tag equivalence, and `StreamId.format`/`parse` round-trip invertibility (6/6 tests).
+
 ## v0.1.1 — 2026-12-29
 
 ### Security

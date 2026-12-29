@@ -4,4 +4,4 @@ namespace redis_ext
 /// Redis Cluster (CRC16 hash-slot routing + `MOVED`/`ASK` state machine), Redis Streams
 /// (`XADD`/`XGROUP`/`XREADGROUP`/`XACK`/`XPENDING`/`XAUTOCLAIM` RESP encoders + Stream IDs),
 /// and RESP3 `CLIENT TRACKING` bounded L1 cache invalidation engine for Blood v0.0.26.
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
