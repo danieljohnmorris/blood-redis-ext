@@ -3,7 +3,12 @@
 Pure-Blood, zero-capability (`caps: []`), zero-FFI **Redis Cluster, Redis Streams, and RESP3 `CLIENT TRACKING` L1 cache invalidation** companion library for [Blood](https://blood-lang.org) `v0.0.26` (`pkg/redis`).
 
 [![CI](https://github.com/danieljohnmorris/blood-redis-ext/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/blood-redis-ext/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-blood--redis--ext-dc1f3a)](https://danieljohnmorris.github.io/blood-redis-ext/)
+[![Version](https://img.shields.io/badge/version-v0.1.2-222)](https://github.com/danieljohnmorris/blood-redis-ext/releases/tag/v0.1.2)
+[![Capabilities](https://img.shields.io/badge/caps-none%20(%5B%5D)-brightgreen)](./package.blood)
 [![blood.so](https://img.shields.io/badge/blood.so-listed-dc1f3a)](https://blood.so/project/danieljohnmorris--blood-redis-ext/?utm_source=github&utm_medium=badge)
+
+- **Documentation (v0.1.2):** [danieljohnmorris.github.io/blood-redis-ext/](https://danieljohnmorris.github.io/blood-redis-ext/)
 
 ## Features
 
