@@ -4,6 +4,7 @@ Pure-Blood, zero-capability (`caps: []`), zero-FFI **Redis Cluster, Redis Stream
 
 [![CI](https://github.com/danieljohnmorris/blood-redis-ext/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/blood-redis-ext/actions/workflows/ci.yml)
 [![blood.so](https://img.shields.io/badge/blood.so-listed-dc1f3a)](https://blood.so/project/danieljohnmorris--blood-redis-ext/?utm_source=github&utm_medium=badge)
+[![BloodPkg](https://bloodpkg.org/badge/danieljohnmorris/blood-redis-ext.svg)](https://bloodpkg.org/pkg/danieljohnmorris/blood-redis-ext/)
 
 ## Features
 
